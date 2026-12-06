@@ -76,7 +76,6 @@ function loadFromFile(path: string): readonly SweBenchInstance[] {
       // interrupted cache write) must not abort the whole load. Skip it
       // and report which file + line was bad so the cause is obvious.
       const reason = caught instanceof Error ? caught.message : String(caught);
-      // eslint-disable-next-line no-console
       console.warn(`Skipping malformed JSONL at ${path} line ${String(i + 1)}: ${reason}`);
     }
   }
