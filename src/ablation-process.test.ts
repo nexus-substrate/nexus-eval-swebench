@@ -15,7 +15,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CloneInstance } from './ablation-checkout.js';
 import { MAX_PATCH_BYTES, UNMEASURED, buildErroredOutcome } from './ablation-record.js';
 import {
+  CLI_SLOTS,
   HarnessFaultError,
+  checkedDisabledClis,
   childEnv,
   createProcessRunner,
   findAgentFiles,
@@ -206,6 +208,7 @@ describe('childEnv', () => {
       HOME: '/run/home',
       NEXUS_DATA_DIR: '/run/data',
       NEXUS_TMPDIR: '/run/tmp',
+      NEXUS_DISABLED_CLIS: '',
     });
   });
 
@@ -237,6 +240,32 @@ describe('childEnv', () => {
     'NEXUS_DATA_DIR',
   ])('refuses to pass %s', (name) => {
     expect(() => childEnv(DIRS, [name])).toThrow(/may not be passed/);
+  });
+});
+
+describe('switching CLI slots off', () => {
+  const DIRS = { data: '/run/data', tmp: '/run/tmp', home: '/run/home' };
+
+  it('sets the list for the child in slot order, without repeats', () => {
+    expect(childEnv(DIRS, [], ['opencode', 'gemini', 'opencode'])['NEXUS_DISABLED_CLIS']).toBe(
+      'gemini,opencode',
+    );
+  });
+
+  it('sets an empty list when nothing is switched off, so an inherited value cannot apply', () => {
+    expect(childEnv(DIRS, [])['NEXUS_DISABLED_CLIS']).toBe('');
+  });
+
+  it.each(['Gemini', 'agy', 'antigravity', 'open code', ''])('refuses the unknown slot %j', (name) => {
+    expect(() => checkedDisabledClis([name])).toThrow(/unknown CLI slot/);
+  });
+
+  it('refuses to switch every slot off', () => {
+    expect(() => checkedDisabledClis([...CLI_SLOTS])).toThrow(/every CLI slot/);
+  });
+
+  it('takes nothing as nothing', () => {
+    expect(checkedDisabledClis(undefined)).toEqual([]);
   });
 });
 
@@ -330,6 +359,29 @@ describe('createProcessRunner', () => {
       ...over,
     });
   }
+
+  it('refuses an unknown CLI slot when it is built, before any run', () => {
+    expect(() => runner({ disabledClis: ['agy'] })).toThrow(/unknown CLI slot/);
+  });
+
+  it('switches the listed slots off for the child and records them', async () => {
+    const seenFile = join(root, 'seen.json');
+    process.env['SEEN_FILE'] = seenFile;
+    let out;
+    try {
+      out = await runner({ disabledClis: ['opencode', 'gemini'] })({ instance: INSTANCE, arm: 'full' });
+    } finally {
+      delete process.env['SEEN_FILE'];
+    }
+    const seen = JSON.parse(readFileSync(seenFile, 'utf8')) as { env: Record<string, string> };
+    expect(seen.env['NEXUS_DISABLED_CLIS']).toBe('gemini,opencode');
+    expect(out.record.disabledClis).toEqual(['gemini', 'opencode']);
+  });
+
+  it('records that no slot was switched off', async () => {
+    const out = await runner()({ instance: INSTANCE, arm: 'full' });
+    expect(out.record.disabledClis).toEqual([]);
+  });
 
   it('does not start without a stated isolation', () => {
     expect(() => runner({ isolation: undefined as never })).toThrow(/stated isolation/);
