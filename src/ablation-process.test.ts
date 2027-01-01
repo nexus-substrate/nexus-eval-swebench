@@ -277,6 +277,8 @@ describe('childEnv', () => {
     'OPENAI_API_KEY',
     'GOOGLE_AI_API_KEY',
     'ANTHROPIC_AUTH_TOKEN',
+    'CLAUDE_CODE_OAUTH_TOKEN',
+    'HF_TOKEN',
     'OPENAI_BASE_URL',
     'ANTHROPIC_BASE_URL',
     'OPENAI_API_BASE',

@@ -1,0 +1,35 @@
+# Image for an ablation run. Built from the repository root:
+#   docker build -f container/Containerfile \
+#     --build-arg CLAUDE_CODE_VERSION=<x.y.z> --build-arg CODEX_VERSION=<x.y.z> \
+#     -t nexus-eval-ablation .
+#
+# The image holds no login and no key. Logins live in a volume mounted as the
+# home directory at run time (see container/README.md).
+FROM node:24-bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# The coding CLIs the pipeline drives. The versions are required, so that a
+# run can say which ones it used; there is no default.
+ARG CLAUDE_CODE_VERSION
+ARG CODEX_VERSION
+RUN test -n "$CLAUDE_CODE_VERSION" && test -n "$CODEX_VERSION" \
+ && npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}" \
+ && npm cache clean --force
+
+WORKDIR /opt/harness
+COPY package.json package-lock.json tsconfig.json ./
+COPY src ./src
+RUN npm ci && npm run build && npm cache clean --force
+
+# One unprivileged user runs the harness and the agents. The directories are
+# mount points; see container/run.sh for what goes where.
+RUN useradd --create-home --uid 10001 runner \
+ && mkdir /work /out /logs /in \
+ && chown runner:runner /work /out /logs
+USER runner
+ENV HOME=/home/runner
+
+ENTRYPOINT ["node", "/opt/harness/dist/ablation-main.js"]
