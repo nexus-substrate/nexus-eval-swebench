@@ -1,5 +1,6 @@
-# The scoring machine's guard while it is being set up: the internet is open to it, and nothing
-# else is. Never load this while a patch, or anything a patch has touched, is on the machine.
+# The scoring machine's guard while it is being set up: public addresses are open to it, and the
+# laptop and the local network are not. Never load this while a patch, or anything a patch has
+# touched, is on the machine.
 #
 # Loading it replaces this table as one step, and touches no other table.
 # network.xml names the bridge. test.py tries these rules; check.py is for the guest.
@@ -7,16 +8,23 @@
 table inet scoring_guard
 delete table inet scoring_guard
 table inet scoring_guard {
+  # The guest has one address. A packet from any other is forged: refusing it would send the refusal,
+  # with part of the packet in it, to whoever the forged address belongs to, and it could pass for
+  # an answer to a connection of the laptop's. So it is dropped, before anything else looks at it.
+  # IPv6 goes the same way: the guest has none.
+  chain source {
+    type filter hook prerouting priority raw; policy accept;
+    iifname != "virbr-scr" return
+    ip saddr 192.168.232.20 accept
+    counter drop
+  }
+
   chain input {
     type filter hook input priority filter - 10; policy accept;
     iifname != "virbr-scr" return
     # Answers to connections the laptop began, and nothing the guest began.
     ct state established ct direction reply accept
-    meta nfproto ipv4 udp sport 68 udp dport 67 accept
-    meta nfproto ipv4 udp dport 53 accept
-    meta nfproto ipv4 tcp dport 53 accept
-    meta l4proto tcp counter reject with tcp reset
-    counter reject with icmpx admin-prohibited
+    goto refuse
   }
 
   chain forward {
@@ -26,8 +34,6 @@ table inet scoring_guard {
   }
 
   chain outward {
-    meta nfproto ipv6 meta l4proto tcp counter reject with tcp reset
-    meta nfproto ipv6 counter reject with icmpx admin-prohibited
     ip daddr {
       0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
       172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3
@@ -39,8 +45,9 @@ table inet scoring_guard {
     goto refuse
   }
 
+  # Code 9 (net-prohibited) is used by hardly anyone else, so check.py can tell who refused.
   chain refuse {
     meta l4proto tcp counter reject with tcp reset
-    counter reject with icmpx admin-prohibited
+    counter reject with icmp type net-prohibited
   }
 }
