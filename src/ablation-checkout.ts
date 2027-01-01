@@ -24,8 +24,9 @@
  */
 
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 import type { AgentExecutorConfig, DevPipelineStages } from 'nexus-agents';
 
@@ -113,6 +114,7 @@ function runGit(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn('git', [...args], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -131,17 +133,25 @@ function runGit(
       timedOut = true;
       stop();
     }, timeoutMs);
+    const onAbort = (): void => {
+      stop();
+    };
+    if (signal?.aborted === true) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
       if (out.length < MAX_OUTPUT_BYTES) out += chunk;
     });
     child.on('error', () => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       reject(new Error(`git ${label} could not start`));
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      if (timedOut) reject(new Error(`git ${label} timed out`));
+      signal?.removeEventListener('abort', onAbort);
+      if (signal?.aborted === true) reject(new Error(`git ${label} was cancelled`));
+      else if (timedOut) reject(new Error(`git ${label} timed out`));
       else if (code === 0) resolve(out.trim());
       else reject(new Error(`git ${label} failed`));
     });
@@ -169,7 +179,38 @@ export function assertCheckout({ instanceId, repo, baseCommit }: InstanceCheckou
   if (!FULL_SHA.test(baseCommit)) throw new Error('base commit must be a full lowercase commit hash');
 }
 
-export type CloneInstance = (checkout: InstanceCheckout, parent?: string) => Promise<ClonedInstance>;
+export type CloneInstance = (
+  checkout: InstanceCheckout,
+  parent?: string,
+  signal?: AbortSignal,
+) => Promise<ClonedInstance>;
+
+/** The work root cannot be used. This is a fault of the setup, not a result for an instance. */
+export class WorkRootError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkRootError';
+  }
+}
+
+/**
+ * A checkout inside a repository could fall back to that repository if its own
+ * were removed. A work root that does not exist yet is judged by the nearest
+ * directory above it that does.
+ */
+export async function assertOutsideRepository(
+  workRoot: string,
+  timeoutMs = DEFAULT_GIT_TIMEOUT_MS,
+): Promise<void> {
+  let existing = resolve(workRoot);
+  while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing);
+  const probe = gitEnv({ allowLocalSource: false });
+  const inside = await runGit(existing, ['rev-parse', '--show-toplevel'], probe, timeoutMs).then(
+    () => true,
+    () => false,
+  );
+  if (inside) throw new WorkRootError('work root must not be inside a git repository');
+}
 
 /**
  * Returns a function that clones one instance's repository at its base commit.
@@ -180,23 +221,14 @@ export function createClone(config: CloneConfig): CloneInstance {
   const source = config.cloneSource ?? githubSource;
 
   const env = gitEnv({ ceiling: config.workRoot, allowLocalSource: config.allowLocalSource === true });
-  const git = (cwd: string, args: readonly string[]): Promise<string> => runGit(cwd, args, env, timeout);
 
-  /** A checkout inside a repository could fall back to that repository if its own were removed. */
-  async function assertOutsideRepository(): Promise<void> {
-    const probe = gitEnv({ allowLocalSource: false });
-    const inside = await runGit(config.workRoot, ['rev-parse', '--show-toplevel'], probe, timeout).then(
-      () => true,
-      () => false,
-    );
-    if (inside) throw new Error('work root must not be inside a git repository');
-  }
-
-  return async ({ instanceId, repo, baseCommit }, parent) => {
+  return async ({ instanceId, repo, baseCommit }, parent, signal) => {
     assertCheckout({ instanceId, repo, baseCommit });
+    const git = (cwd: string, args: readonly string[]): Promise<string> =>
+      runGit(cwd, args, env, timeout, signal);
 
+    await assertOutsideRepository(config.workRoot, timeout);
     await mkdir(config.workRoot, { recursive: true });
-    await assertOutsideRepository();
     const directory = await mkdtemp(join(parent ?? config.workRoot, `${instanceId}-`));
     const remove = (): Promise<void> => rm(directory, { recursive: true, force: true });
     try {

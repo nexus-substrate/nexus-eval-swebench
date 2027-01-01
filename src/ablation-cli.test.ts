@@ -44,6 +44,7 @@ function deps(over: Partial<AblationCliDeps> = {}): { deps: AblationCliDeps; see
       inContainer: () => true,
       realPath: (path) => path,
       assertHome: () => Promise.resolve(),
+      assertWorkRoot: () => Promise.resolve(),
       createRunner: (config) => {
         seen.runnerConfigs.push(config);
         return runOne;
@@ -61,17 +62,22 @@ function deps(over: Partial<AblationCliDeps> = {}): { deps: AblationCliDeps; see
 }
 
 describe('parseInstances', () => {
-  it.each(['patch', 'test_patch', 'hints_text', 'FAIL_TO_PASS', 'PASS_TO_PASS'])(
+  it.each(['patch', 'test_patch', 'hints_text', 'FAIL_TO_PASS', 'fail_to_pass', 'fix_patch', 'meta'])(
     'refuses a row that carries %s, even when empty',
     (name) => {
       expect(() => parseInstances(row('one-1', { [name]: '' }))).toThrow(
-        new RegExp(`line 1: carries ${name}; strip`),
+        new RegExp(`line 1: carries ${name}; a row may hold only instance_id`),
       );
     },
   );
 
-  it('reads a file that starts with a byte order mark, and other fields', () => {
-    expect(parseInstances(`\uFEFF${row('one-1', { created_at: '2026-01-01' })}\r\n`)).toHaveLength(1);
+  it('allows the version, the creation date and the setup commit', () => {
+    const extra = { version: '1.2', created_at: '2026-01-01', environment_setup_commit: SHA };
+    expect(parseInstances(row('one-1', extra))).toHaveLength(1);
+  });
+
+  it('reads a file that starts with a byte order mark and other line ends', () => {
+    expect(parseInstances(`\uFEFF${row('one-1', {})}\r\n`)).toHaveLength(1);
   });
 
   it('reads the four fields and sets no fix and no test patch', () => {
@@ -167,6 +173,7 @@ describe('parseAblationArgs', () => {
     ['no output directory', [...ARGS.slice(0, 4), ...ARGS.slice(6)], /--out is required/],
     ['a timeout of zero', [...ARGS, '--timeout-ms', '0'], /whole number above zero/],
     ['a timeout that is not a number', [...ARGS, '--timeout-ms', '1e3'], /whole number above zero/],
+    ['a timeout longer than a timer takes', [...ARGS, '--timeout-ms', '2147483648'], /at most 2147483647/],
     ['an unknown flag', [...ARGS, '--pass-env', 'X'], /pass-env/],
     ['a stray word', [...ARGS, 'run'], /positional/i],
   ])('refuses %s', (_name, args, message) => {
@@ -278,7 +285,17 @@ describe('runAblationCli', () => {
       /--instances must not be inside/,
     ],
     ['the home inside the work root', ['--home', '/w/home'], /must not be inside one another/],
-    ['the work root inside the home', ['--home', '/'], /inside/],
+    ['the work root inside the home', ['--home', '/w', '--work-root', '/w/x'], /one another/],
+    [
+      'the work root inside the output',
+      ['--out', '/o', '--work-root', '/o/w'],
+      /--work-root must not be inside --out/,
+    ],
+    [
+      'the home inside the logs',
+      ['--log-dir', '/l', '--home', '/l/h'],
+      /--home must not be inside --log-dir/,
+    ],
   ])('refuses %s, in a dry run too', async (_name, extra, message) => {
     const { deps: d, seen } = deps();
     await expect(runAblationCli([...ARGS, ...extra], d)).rejects.toThrow(message);
@@ -293,6 +310,25 @@ describe('runAblationCli', () => {
   it('compares paths with links followed', async () => {
     const { deps: d } = deps({ realPath: (path) => (path === '/o' ? '/w/linked' : path) });
     await expect(runAblationCli(ARGS, d)).rejects.toThrow(/--out must not be inside --work-root/);
+  });
+
+  it('accepts the longest timeout a timer takes', async () => {
+    const { deps: d, seen } = deps();
+    await runAblationCli([...ARGS, '--timeout-ms', '2147483647'], d);
+    expect(seen.runnerConfigs[0]).toMatchObject({ timeoutMs: 2147483647 });
+  });
+
+  it('checks the work root before printing, in a dry run too', async () => {
+    const asked: string[] = [];
+    const { deps: d, seen } = deps({
+      assertWorkRoot: (workRoot) => {
+        asked.push(workRoot);
+        return Promise.reject(new Error('work root must not be inside a git repository'));
+      },
+    });
+    await expect(runAblationCli(ARGS, d)).rejects.toThrow(/inside a git repository/);
+    expect(asked).toEqual(['/w']);
+    expect(seen.output).toBe('');
   });
 
   it('checks a named home before printing, in a dry run too', async () => {
@@ -364,6 +400,7 @@ describe('realPathOf', () => {
       mkdirSync(join(root, 'real'));
       symlinkSync(join(root, 'real'), join(root, 'link'));
       expect(realPathOf(join(root, 'link', 'new', 'out'))).toBe(join(realPathOf(root), 'real', 'new', 'out'));
+      expect(realPathOf('/')).toBe('/');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

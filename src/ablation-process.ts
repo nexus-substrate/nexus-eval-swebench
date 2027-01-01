@@ -34,6 +34,7 @@ import {
   type CloneInstance,
   type ClonedInstance,
   type StageSettings,
+  WorkRootError,
   absolutePath,
 } from './ablation-checkout.js';
 import {
@@ -181,15 +182,9 @@ interface RunDirs {
   readonly home: string;
 }
 
-/** True when an address carries a user name or password. An address that cannot be read counts. */
+/** True when an address may carry a user name or password. */
 function hasLogin(address: string): boolean {
-  if (address.includes('@')) return true;
-  try {
-    const url = new URL(address);
-    return url.username !== '' || url.password !== '';
-  } catch {
-    return false;
-  }
+  return address.includes('@');
 }
 
 /** The child's environment: the listed names, then the settings the harness owns. */
@@ -203,7 +198,7 @@ export function childEnv(
     if (REFUSED_ENV.test(name)) throw new Error(`environment name ${name} may not be passed to a run`);
     const value = process.env[name];
     if (value === undefined) continue;
-    if (/^https?_proxy$/i.test(name) && hasLogin(value)) {
+    if (/^(https?|all|ftp)_proxy$/i.test(name) && hasLogin(value)) {
       throw new Error(`${name} carries a user name or password, which the run's agents could read`);
     }
     env[name] = name === 'PATH' ? absolutePath(value) : value;
@@ -235,7 +230,9 @@ function onParentSignal(signal: NodeJS.Signals): void {
   for (const pid of active) killGroup(pid);
   process.off('SIGINT', onParentSignal);
   process.off('SIGTERM', onParentSignal);
-  process.kill(process.pid, signal);
+  // With no other listener the signal must still end the process. A caller that
+  // listens has been told already, and ends the run in its own way.
+  if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
 }
 
 function onParentExit(): void {
@@ -608,9 +605,11 @@ export function createProcessRunner(
 
     let cloned: ClonedInstance;
     try {
-      cloned = await config.clone({ instanceId, repo, baseCommit }, root);
-    } catch {
+      cloned = await config.clone({ instanceId, repo, baseCommit }, root, signal);
+    } catch (error) {
       await removeAll();
+      if (error instanceof WorkRootError) throw new HarnessFaultError(error.message);
+      if (signal?.aborted === true) throw new Error('the run was cancelled', { cause: error });
       return stamp(errored('prepare'), {});
     }
 

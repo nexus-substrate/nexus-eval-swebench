@@ -24,7 +24,8 @@ Usage:
 
 Required:
   --instances <file>      JSON lines; each line has instance_id, repo, base_commit, problem_statement.
-                          A line that carries the fix, the tests or hints is refused: strip them first.
+                          A line with any other field but version, created_at and
+                          environment_setup_commit is refused: strip the fix, tests and hints first.
   --arms <list>           Comma-separated: ${ARM_IDS.join(', ')}.
   --out <dir>             Output directory (outcomes, records, predictions, manifest).
   --work-root <dir>       Scratch directory for checkouts. Must not be inside a repository.
@@ -70,6 +71,8 @@ export interface AblationCliDeps {
   readonly realPath: (path: string) => string;
   /** Refuses a home directory that is missing or holds push access. `assertHome` in a real run. */
   readonly assertHome: (home: string, isolation: Isolation) => Promise<void>;
+  /** Refuses a work root inside a repository. `assertOutsideRepository` in a real run. */
+  readonly assertWorkRoot: (workRoot: string) => Promise<void>;
   /** Builds the function that runs one instance under one arm. */
   readonly createRunner: (config: Omit<ProcessConfig, 'clone' | 'childEntry'>) => BatchInput['runOne'];
   readonly runBatch: (input: BatchInput) => Promise<BatchSummary>;
@@ -121,6 +124,10 @@ export function assertApart(plan: AblationPlan, realPath: (path: string) => stri
   for (const [keptFlag, keptPath] of kept) {
     for (const [reachFlag, reachPath] of reach) {
       if (within(keptPath, reachPath)) throw new Error(`${keptFlag} must not be inside ${reachFlag}`);
+      // The instances file is a file, so nothing can be inside it.
+      if (keptFlag !== '--instances' && within(reachPath, keptPath)) {
+        throw new Error(`${reachFlag} must not be inside ${keptFlag}`);
+      }
     }
   }
   const [work, home] = reach;
@@ -129,8 +136,22 @@ export function assertApart(plan: AblationPlan, realPath: (path: string) => stri
   }
 }
 
-/** Fields of a dataset row that give the answer away. */
-const ANSWER_FIELDS = ['patch', 'test_patch', 'hints_text', 'FAIL_TO_PASS', 'PASS_TO_PASS'];
+/**
+ * The only fields a row may have. Datasets name the fix, the tests and hints
+ * in many ways, so everything not listed is refused.
+ */
+const ALLOWED_FIELDS = new Set([
+  'instance_id',
+  'repo',
+  'base_commit',
+  'problem_statement',
+  'version',
+  'created_at',
+  'environment_setup_commit',
+]);
+
+/** The longest delay a timer takes; a longer one would fire at once. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 function text(value: unknown, name: string, line: number): string {
   if (typeof value !== 'string' || value === '') {
@@ -163,10 +184,10 @@ export function parseInstances(content: string): SweBenchInstance[] {
         throw new Error(`instances line ${String(line)}: not an object`);
       }
       const fields = row as Record<string, unknown>;
-      const answers = ANSWER_FIELDS.filter((name) => name in fields);
+      const answers = Object.keys(fields).filter((name) => !ALLOWED_FIELDS.has(name));
       if (answers.length > 0) {
         throw new Error(
-          `instances line ${String(line)}: carries ${answers.join(', ')}; strip these from the file first`,
+          `instances line ${String(line)}: carries ${answers.join(', ')}; a row may hold only ${[...ALLOWED_FIELDS].join(', ')}`,
         );
       }
       const instanceId = text(fields['instance_id'], 'instance_id', line);
@@ -220,6 +241,9 @@ function parseArms(value: string | undefined): ArmId[] {
 function parseTimeout(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
   if (!/^[1-9]\d*$/.test(value)) throw new Error('--timeout-ms must be a whole number above zero');
+  if (Number(value) > MAX_TIMEOUT_MS) {
+    throw new Error(`--timeout-ms must be at most ${String(MAX_TIMEOUT_MS)}`);
+  }
   return Number(value);
 }
 
@@ -310,6 +334,7 @@ export async function runAblationCli(args: readonly string[], deps: AblationCliD
   };
   assertBatch(batch);
   assertApart(plan, deps.realPath);
+  await deps.assertWorkRoot(plan.workRoot);
   if (plan.home !== undefined) await deps.assertHome(plan.home, plan.isolation);
   const runOne = deps.createRunner({
     workRoot: plan.workRoot,

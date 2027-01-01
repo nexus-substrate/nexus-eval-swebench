@@ -12,7 +12,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { CloneInstance } from './ablation-checkout.js';
+import { type CloneInstance, WorkRootError } from './ablation-checkout.js';
 import { MAX_PATCH_BYTES, UNMEASURED, buildErroredOutcome } from './ablation-record.js';
 import {
   CLI_SLOTS,
@@ -225,6 +225,15 @@ describe('childEnv', () => {
       }
     },
   );
+
+  it.each(['ALL_PROXY', 'http_proxy', 'ftp_proxy'])('checks %s for a login too', (name) => {
+    process.env[name] = 'http://user@proxy.example';
+    try {
+      expect(() => childEnv(DIRS, [name])).toThrow(/user name or password/);
+    } finally {
+      delete process.env[name];
+    }
+  });
 
   it('passes a proxy address without a login', () => {
     const saved = process.env['HTTPS_PROXY'];
@@ -723,6 +732,27 @@ describe('createProcessRunner', () => {
         );
       }
     });
+  });
+
+  it('reports an unusable work root as a fault of the harness, not as a result', async () => {
+    const run = runner({
+      clone: () => Promise.reject(new WorkRootError('work root must not be inside a git repository')),
+    });
+    await expect(run({ instance: INSTANCE, arm: 'full' })).rejects.toBeInstanceOf(HarnessFaultError);
+    expect(readdirSync(workRoot)).toEqual([]);
+  });
+
+  it('hands the cancel signal to the clone, and a cancelled clone is not a result', async () => {
+    const stop = new AbortController();
+    const clone = vi.fn<CloneInstance>(() => {
+      stop.abort();
+      return Promise.reject(new Error('git clone was cancelled'));
+    });
+    await expect(runner({ clone })({ instance: INSTANCE, arm: 'full', signal: stop.signal })).rejects.toThrow(
+      /the run was cancelled/,
+    );
+    expect(clone.mock.calls[0]?.[2]).toBe(stop.signal);
+    expect(readdirSync(workRoot)).toEqual([]);
   });
 
   it('records a failed clone as a failed prepare and starts no child', async () => {

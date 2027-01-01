@@ -8,13 +8,14 @@
 import { fileURLToPath } from 'node:url';
 
 import { runBatch } from './ablation-batch.js';
-import { createClone } from './ablation-checkout.js';
+import { assertOutsideRepository, createClone } from './ablation-checkout.js';
 import { inContainer, readText, realPathOf, runAblationCli } from './ablation-cli.js';
 import { assertHome, createProcessRunner } from './ablation-process.js';
 
 // The first signal cancels the batch, which then finishes its files and removes
-// its lock. The listener stays on, because the process runner raises the signal
-// again once it has stopped its children. A third delivery ends the process.
+// its lock. The process runner stops its children on the same signal. A third
+// signal ends the process at once, and then the lock file in the output
+// directory stays behind.
 const stop = new AbortController();
 let signals = 0;
 function onSignal(): void {
@@ -31,6 +32,7 @@ try {
     inContainer: () => inContainer(),
     realPath: realPathOf,
     assertHome,
+    assertWorkRoot: (workRoot) => assertOutsideRepository(workRoot),
     createRunner: (config) =>
       createProcessRunner({
         ...config,
