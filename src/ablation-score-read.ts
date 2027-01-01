@@ -7,8 +7,11 @@
  * in it is untrusted. Which patches were submitted is taken from the caller's
  * own `runs.jsonl`, written by `nexus-eval-ablation-score-prep`, never from the
  * run directory. Paths into the run directory are built only from checked ids
- * and fixed names, and a file is read only when its directory really is inside
- * the run directory.
+ * and fixed names. Before a file is read, its directory is resolved and must be
+ * inside the run directory, and the file itself must not be a link. That is
+ * checked a moment before the read and not held across it, and a hard link to
+ * a file elsewhere is read like any file. What is read never leaves this
+ * command: only a verdict from a fixed list does.
  *
  * It runs no program and calls no model. It has been tried on made-up files
  * only, never on files the evaluation wrote.
@@ -19,8 +22,8 @@
 import { dirname, join, sep } from 'node:path';
 
 import { armModelName, assertInstanceId, jsonLine } from './ablation-record.js';
-import { readScoringRun } from './ablation-report.js';
-import type { TaskFiles } from './ablation-report.js';
+import { openScoringRun } from './ablation-report.js';
+import type { TaskFault, TaskVerdict } from './ablation-report.js';
 import { assertApart } from './ablation-score-prep.js';
 import { ARM_IDS, isArmId } from './arms.js';
 import type { ArmId } from './arms.js';
@@ -40,9 +43,11 @@ Usage:
   --help               Print this and exit.
 
 Writes verdicts.jsonl and read-summary.json.
-Exit 0: every submitted patch has a verdict and nothing was out of place.
-Exit 3: written, but something about a task did not add up; see read-summary.json.
-Exit 2: refused or failed. A failure while writing leaves --out incomplete, and says so.
+Exit 0: every submitted patch has a verdict and no task was out of place.
+Exit 3: written, but something about a task did not add up, or a file of a task could not
+        be read; see read-summary.json.
+Exit 2: refused or failed: bad arguments, a summary that is missing or cannot be used, or a
+        failure while writing, which leaves --out incomplete and says so.
 It scores nothing itself and calls no model. A resolved verdict is the evaluation's, read from
 test output a patch controls; this command cannot tell a forged one.
 `;
@@ -95,7 +100,11 @@ function parseArgs(args: readonly string[]): Plan {
     return value;
   };
   const runId = need('--run-id');
-  if (!RUN_ID.test(runId)) throw new Error('--run-id must be at most 64 letters, digits, ".", "_" or "-"');
+  if (!RUN_ID.test(runId)) {
+    throw new Error(
+      '--run-id must be at most 64 letters, digits, ".", "_" or "-", and start with a letter or digit',
+    );
+  }
   const arm = need('--arm');
   if (!isArmId(arm)) throw new Error('--arm names an arm that is not known');
   const timeout = need('--timeout');
@@ -121,7 +130,8 @@ function decode(bytes: Uint8Array, what: string): string {
 /** The ids of the arm's runs that score-prep marked for scoring, in file order. */
 function submittedOf(text: string, arm: ArmId): string[] {
   const ids: string[] = [];
-  text.split('\n').forEach((row, index) => {
+  text.split('\n').forEach((line, index) => {
+    const row = line.endsWith('\r') ? line.slice(0, -1) : line;
     if (row === '') return;
     const where = `runs line ${String(index + 1)}`;
     let parsed: unknown;
@@ -145,7 +155,7 @@ function submittedOf(text: string, arm: ArmId): string[] {
 }
 
 export async function runScoreReadCli(args: readonly string[], deps: ScoreReadDeps): Promise<number> {
-  if (args.includes('--help')) {
+  if (args.length === 1 && args[0] === '--help') {
     deps.write(SCORE_READ_HELP);
     return 0;
   }
@@ -188,37 +198,52 @@ export async function runScoreReadCli(args: readonly string[], deps: ScoreReadDe
   if (summaryBytes === undefined) throw new Error('the summary of the run is not there');
   const summary = decode(summaryBytes, 'the summary of the run');
 
-  const tasks = new Map<string, TaskFiles>();
+  const run = openScoringRun({ submitted, timeoutSeconds: plan.timeoutSeconds, summary });
+  const verdicts: TaskVerdict[] = [];
+  const faults: TaskFault[] = [];
+  // One task at a time, and nothing of a task is kept but its verdict: a run can hold many large logs.
   for (const id of submitted) {
     const dir = join(plan.runDir, 'logs', 'run_evaluation', plan.runId, model, id);
-    const report = await readInside(join(dir, 'report.json'), MAX_REPORT_BYTES);
-    const log = await readInside(join(dir, 'run_instance.log'), MAX_LOG_BYTES);
-    tasks.set(id, {
-      // A report that is not text is given as it is not: the reader then calls it out of form.
-      ...(report === undefined ? {} : { report: new TextDecoder('utf-8').decode(report) }),
-      // A log holds raw test output, which need not be text; what cannot be read becomes a mark.
-      ...(log === undefined ? {} : { log: new TextDecoder('utf-8').decode(log) }),
-    });
+    try {
+      const report = await readInside(join(dir, 'report.json'), MAX_REPORT_BYTES);
+      // The log decides only a task that has no report, so it is read only then.
+      const log =
+        report === undefined ? await readInside(join(dir, 'run_instance.log'), MAX_LOG_BYTES) : undefined;
+      const read = run.readTask(id, {
+        // A report that is not text is given as it is not: the reader then calls it out of form.
+        ...(report === undefined ? {} : { report: new TextDecoder('utf-8').decode(report) }),
+        // A log holds raw test output, which need not be text; what cannot be read becomes a mark.
+        ...(log === undefined ? {} : { log: new TextDecoder('utf-8').decode(log) }),
+      });
+      verdicts.push(read.verdict);
+      if (read.fault !== undefined) faults.push(read.fault);
+    } catch {
+      // One task whose files cannot be read must not cost every other task its verdict.
+      verdicts.push({ instanceId: id, verdict: 'error' });
+      faults.push({
+        instanceId: id,
+        reason: 'a file of the task could not be read as a plain file inside the run',
+      });
+    }
   }
 
-  const read = readScoringRun({ submitted, timeoutSeconds: plan.timeoutSeconds, summary, tasks });
   const counts: Record<string, number> = {};
-  for (const { verdict } of read.verdicts) counts[verdict] = (counts[verdict] ?? 0) + 1;
+  for (const { verdict } of verdicts) counts[verdict] = (counts[verdict] ?? 0) + 1;
   const readSummary = {
     arm: plan.arm,
     runId: plan.runId,
     timeoutSeconds: plan.timeoutSeconds,
     submitted: submitted.length,
     verdicts: counts,
-    faults: read.faults,
-    otherIdsInSummary: read.otherIdsInSummary,
+    faults,
+    otherIdsInSummary: run.otherIdsInSummary,
   };
 
   await deps.makeNewDir(plan.out);
   try {
     await deps.writeNew(
       join(plan.out, 'verdicts.jsonl'),
-      read.verdicts.map((verdict) => jsonLine({ arm: plan.arm, ...verdict })).join(''),
+      verdicts.map((verdict) => jsonLine({ arm: plan.arm, ...verdict })).join(''),
     );
     await deps.writeNew(join(plan.out, 'read-summary.json'), `${JSON.stringify(readSummary, null, 2)}\n`);
   } catch (error) {
@@ -227,8 +252,10 @@ export async function runScoreReadCli(args: readonly string[], deps: ScoreReadDe
 
   const order = ['resolved', 'unresolved', 'patch_did_not_apply', 'timeout', 'error'];
   deps.write(`verdicts: ${order.map((name) => `${name} ${String(counts[name] ?? 0)}`).join(', ')}\n`);
-  if (read.faults.length > 0) {
-    deps.write(`${String(read.faults.length)} task(s) did not add up; see read-summary.json\n`);
+  if (run.otherIdsInSummary > 0) {
+    deps.write(`the summary lists ${String(run.otherIdsInSummary)} id(s) that were not submitted\n`);
   }
-  return read.faults.length > 0 ? 3 : 0;
+  if (faults.length > 0)
+    deps.write(`${String(faults.length)} task(s) did not add up; see read-summary.json\n`);
+  return faults.length > 0 ? 3 : 0;
 }

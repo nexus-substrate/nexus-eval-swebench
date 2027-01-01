@@ -162,7 +162,6 @@ describe('runScoreReadCli', () => {
       '/lap/runs.jsonl',
       `${RUN}/${MODEL}.r1.json`,
       `${TASKS}/a__a-1/report.json`,
-      `${TASKS}/a__a-1/run_instance.log`,
       `${TASKS}/b__b-2/report.json`,
       `${TASKS}/b__b-2/run_instance.log`,
     ]);
@@ -205,19 +204,83 @@ describe('runScoreReadCli', () => {
     ]);
   });
 
-  it('refuses a task directory that leads outside the run directory', async () => {
-    const w = world(goodFiles(), { real: { [`${TASKS}/a__a-1`]: '/etc' } });
-    await expect(runScoreReadCli(ARGS, w.deps)).rejects.toThrow(/outside the run directory/);
-    expect(w.reads.map(([path]) => path)).not.toContain(`${TASKS}/a__a-1/report.json`);
-    expect(w.dirs).toEqual([]);
+  it('gives a task whose files cannot be read an error and a fault, and still reads the others', async () => {
+    const reason = 'a file of the task could not be read as a plain file inside the run';
+    const outside = world(goodFiles(), { real: { [`${TASKS}/a__a-1`]: '/etc' } });
+    expect(await runScoreReadCli(ARGS, outside.deps)).toBe(3);
+    expect(outside.reads.map(([path]) => path)).not.toContain(`${TASKS}/a__a-1/report.json`);
+    expect(lines(outside.written.get('/lap/verdicts/verdicts.jsonl'))).toEqual([
+      { arm: 'full', instanceId: 'a__a-1', verdict: 'error' },
+      { arm: 'full', instanceId: 'b__b-2', verdict: 'patch_did_not_apply' },
+    ]);
+    expect(JSON.parse(outside.written.get('/lap/verdicts/read-summary.json') ?? '{}')).toMatchObject({
+      faults: [{ instanceId: 'a__a-1', reason }],
+    });
+
     const sibling = world(goodFiles(), { real: { [`${TASKS}/a__a-1`]: '/s/run-other/x' } });
-    await expect(runScoreReadCli(ARGS, sibling.deps)).rejects.toThrow(/outside the run directory/);
+    expect(await runScoreReadCli(ARGS, sibling.deps)).toBe(3);
+    expect(sibling.reads.map(([path]) => path)).not.toContain(`${TASKS}/a__a-1/report.json`);
+
+    const notPlain = world(goodFiles(), { readError: 'a__a-1/report.json' });
+    expect(await runScoreReadCli(ARGS, notPlain.deps)).toBe(3);
+    expect(lines(notPlain.written.get('/lap/verdicts/verdicts.jsonl'))).toHaveLength(2);
+    expect(notPlain.written.get('/lap/verdicts/read-summary.json')).not.toContain('not a plain file');
   });
 
-  it('passes on a refusal to read something that is not a plain file', async () => {
-    const w = world(goodFiles(), { readError: 'report.json' });
-    await expect(runScoreReadCli(ARGS, w.deps)).rejects.toThrow(/not a plain file/);
-    expect(w.dirs).toEqual([]);
+  it('refuses, writing nothing, when the summary is not a plain file', async () => {
+    const notPlain = world(goodFiles(), { readError: '.r1.json' });
+    await expect(runScoreReadCli(ARGS, notPlain.deps)).rejects.toThrow(/not a plain file/);
+    expect(notPlain.dirs).toEqual([]);
+  });
+
+  it('builds its paths from the arm it was given', async () => {
+    const model = 'nexus-agents+minus-qa';
+    const dir = `${RUN}/logs/run_evaluation/r1/${model}/a__a-1`;
+    const w = world({
+      '/lap/runs.jsonl': RUNS,
+      [`${RUN}/${model}.r1.json`]: summary({ error_ids: [], submitted_ids: ['a__a-1'] }),
+      [`${dir}/report.json`]: report('a__a-1', true),
+    });
+    expect(await runScoreReadCli(swap('--arm', 'minus-qa'), w.deps)).toBe(0);
+    expect(lines(w.written.get('/lap/verdicts/verdicts.jsonl'))).toEqual([
+      { arm: 'minus-qa', instanceId: 'a__a-1', verdict: 'resolved' },
+    ]);
+  });
+
+  it('holds a timeout to the limit it was told the run had', async () => {
+    const timedOut = `${APPLIED}${TS} - ERROR - Error in evaluating model for b__b-2: b__b-2: Test timed out after 1800 seconds.\n`;
+    const files = { ...goodFiles(), [`${TASKS}/b__b-2/run_instance.log`]: timedOut };
+    const same = world(files);
+    await runScoreReadCli(ARGS, same.deps);
+    expect(lines(same.written.get('/lap/verdicts/verdicts.jsonl'))[1]).toEqual({
+      arm: 'full',
+      instanceId: 'b__b-2',
+      verdict: 'timeout',
+      fromPatchWritableLog: true,
+    });
+    const other = world(files);
+    await runScoreReadCli(swap('--timeout', '60'), other.deps);
+    expect(lines(other.written.get('/lap/verdicts/verdicts.jsonl'))[1]).toMatchObject({ verdict: 'error' });
+  });
+
+  it('says how many ids the summary lists that were not submitted, and still exits 0', async () => {
+    const w = world({
+      ...goodFiles(),
+      [`${RUN}/${MODEL}.r1.json`]: summary({ submitted_ids: ['a__a-1', 'b__b-2', 'z__z-9'] }),
+    });
+    expect(await runScoreReadCli(ARGS, w.deps)).toBe(0);
+    expect(w.printed.join('')).toMatch(/lists 1 id\(s\) that were not submitted/);
+  });
+
+  it('reads a runs file with carriage returns and blank lines', async () => {
+    const w = world({ ...goodFiles(), '/lap/runs.jsonl': RUNS.replaceAll('\n', '\r\n') + '\r\n\n' });
+    expect(await runScoreReadCli(ARGS, w.deps)).toBe(0);
+  });
+
+  it('takes --help only by itself', async () => {
+    const w = world();
+    await expect(runScoreReadCli(['--out', '--help'], w.deps)).rejects.toThrow(/needs a value/);
+    await expect(runScoreReadCli([...ARGS, '--help'], w.deps)).rejects.toThrow(/unknown argument/);
   });
 
   it('refuses an output directory inside or around the run directory, or one that exists', async () => {
