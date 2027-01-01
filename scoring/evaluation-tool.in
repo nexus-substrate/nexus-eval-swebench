@@ -1,0 +1,20 @@
+# What the evaluation tool declares it needs: the `dependencies` of pyproject.toml in
+# SWE-rebench/SWE-bench-fork at commit e4907b7a90eafaa1f0a6428fd04fe31cdd8b4284, unchanged.
+# evaluation-tool.lock is resolved from this file; see docs/ablation-scoring-runbook.md, S2.
+beautifulsoup4
+chardet
+datasets
+docker
+ghapi
+GitPython
+modal
+pre-commit
+python-dotenv
+requests
+rich
+tenacity
+tqdm
+unidiff
+ytsaurus-client
+ytsaurus-yson
+pydantic

@@ -12,8 +12,9 @@ not built. Step 7 exists as `nexus-eval-ablation-score-read`
 (`src/ablation-score-read.ts`, with the rules in `src/ablation-report.ts`): it
 reads one scoring run's summary and each submitted task's report and log, and
 writes a verdict per patch. It too has been run on made-up files only, never on
-files the evaluation wrote. Steps 3 to 6, which run the evaluation, are not
-built. What this page says about this repository was checked against its code.
+files the evaluation wrote. Steps 3 to 6, which run the evaluation, are
+written down in `docs/ablation-scoring-runbook.md` and have never been carried out;
+the network guard they need is not built. What this page says about this repository was checked against its code.
 What it says about the evaluation tool was read in the tool's source at one
 fixed commit on 2027-01-01, by an agent that ran none of it; every such
 statement is what the code says, not what was seen to happen. What it says
@@ -59,8 +60,8 @@ are under `swebench/harness/`.
   is skipped; the tool prints how many were, not which.
 - **Images.** A row's `image_name`, when it has one, is used as it stands; the
   namespace and tag flags are then ignored (`test_spec/test_spec.py`). The name
-  is handed to the container engine unchanged, so a name with a digest should
-  pass through; that was not tried. An image is pulled only when it is not
+  is handed to the container engine unchanged, so a name with a digest
+  passes through as far as the engine; the engine itself was not tried. An image is pulled only when it is not
   there already. No image is built unless the namespace is empty; then base and
   environment images are built for every row, those that name an image
   included. The default cache level can remove a digest-named image after its
@@ -114,8 +115,9 @@ are under `swebench/harness/`.
 
 Still not known: whether the pilot's three rows in `test` equal their rows in
 `2026_03`; whether the image exists for each, and its size; whether their tests
-need the network; whether the container engine's Python library really accepts a
-name with a digest; how the tool's log parsers read test output; whether this commit matches the dataset as it is today.
+need the network; whether the container engine finds an image by a name
+with a digest (its Python library hands such a name on unchanged, tried against a
+stand-in for the engine); how the tool's log parsers read test output; whether this commit matches the dataset as it is today.
 
 ## The plan
 
@@ -158,8 +160,9 @@ first run or a resumed one.
    arm was never given the task, and arms are compared only on tasks none refused. This protects the
    tools that read the file. The patch itself stays hostile and is contained
    only by the machine.
-3. **Pin the evaluation.** One commit of the fork, installed in a fresh Python
-   environment from a lock file with hashes. The rows of the picked tasks are
+3. **Pin the evaluation.** One commit of the fork, run from its checkout in a
+   fresh Python environment that holds only what a lock file with hashes names
+   (`scoring/evaluation-tool.lock`). The rows of the picked tasks are
    kept in a file of our own, compared with the pick, and given to the tool as
    a local file, so nothing is loaded from the dataset when it runs. A row that
    asks for any Linux capability is refused before anything runs, and so is a
@@ -170,8 +173,8 @@ first run or a resumed one.
    pulled once by the name in its row; the digest it resolved to goes into the
    scoring record beside the original name, and the row's `image_name` in our
    file is rewritten to the same repository at that digest, so every later run
-   asks for it. Whether the engine's library
-   takes such a name is the first thing to try. The namespace flag is always
+   asks for it. Whether the engine
+   finds an image by such a name is the first thing to try. The namespace flag is always
    given a value and the cache level is set to keep instance images, since the
    other settings build or delete. If a digest changes, the reference-fix run
    is done again. A digest fixes which image runs, not who built it: the images
