@@ -339,6 +339,7 @@ describe('write scope and one-task arms in a record', () => {
       arm: oneTask,
       durationMs: 1,
       stage: 'refused',
+      refusedFor: 'no_write_path',
       writeScope: scope,
     });
     expect(failed.record.writeScope).toEqual(scope);
@@ -405,6 +406,33 @@ describe('what a record says regardless of its caller', () => {
     for (const status of ['approved', 'empty', 'unapproved', 'no_quorum', UNMEASURED] as const) {
       expect(planStatusUnderArm(status, false)).toBe(status);
     }
+  });
+});
+
+describe('the reason for a refusal', () => {
+  const arm = { id: 'full', stubbed: [] } as const;
+  const base = { instanceId: 'a__a-1', arm, durationMs: 1 };
+
+  it('is recorded for a refused run and is unmeasured for every other', () => {
+    expect(
+      buildErroredOutcome({ ...base, stage: 'refused', refusedFor: 'agent_settings' }).record.refusedFor,
+    ).toBe('agent_settings');
+    expect(buildErroredOutcome({ ...base, stage: 'timeout' }).record.refusedFor).toBe(UNMEASURED);
+    expect(buildErroredOutcome(base).record.refusedFor).toBe(UNMEASURED);
+    expect(buildAblationOutcome({ ...base, result: result() }).record.refusedFor).toBe(UNMEASURED);
+  });
+
+  it('must be given with a refusal, from the list, and with nothing else', () => {
+    expect(() => buildErroredOutcome({ ...base, stage: 'refused' })).toThrow(/needs a reason/);
+    expect(() => buildErroredOutcome({ ...base, stage: 'refused', refusedFor: 'because' as never })).toThrow(
+      /needs a reason/,
+    );
+    expect(() => buildErroredOutcome({ ...base, stage: 'timeout', refusedFor: 'agent_settings' })).toThrow(
+      /only a refused run/,
+    );
+    expect(() => buildErroredOutcome({ ...base, refusedFor: 'agent_settings' })).toThrow(
+      /only a refused run/,
+    );
   });
 });
 

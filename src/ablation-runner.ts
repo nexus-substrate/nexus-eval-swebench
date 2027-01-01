@@ -23,7 +23,14 @@ import {
   buildAblationOutcome,
   buildErroredOutcome,
 } from './ablation-record.js';
-import { type ArmId, MEASUREMENT_ONLY, buildAblationArm, stubbedStagesOf } from './arms.js';
+import {
+  type AnyArmId,
+  MEASUREMENT_ONLY,
+  anyStubbedStagesOf,
+  buildAblationArm,
+  buildOneTaskArm,
+  isOneTaskArmId,
+} from './arms.js';
 import type { SweBenchInstance } from './types.js';
 
 /** All the checkout step is told about an instance. */
@@ -50,7 +57,13 @@ export type RunOptions = Pick<
 
 export interface RunInstanceInput {
   readonly instance: SweBenchInstance;
-  readonly arm: ArmId;
+  readonly arm: AnyArmId;
+  /**
+   * The paths a one-task arm's task may write, decided by whoever holds the
+   * checkout before the run. A one-task arm without them is a bug in the caller
+   * and rejects; the other arms take none.
+   */
+  readonly writePaths?: readonly string[];
   /**
    * Checks out the repository at the base commit and builds the real stages on
    * it. It must remove anything it made if it throws.
@@ -148,7 +161,7 @@ export async function runInstance(input: RunInstanceInput): Promise<AblationOutc
   } catch {
     return buildErroredOutcome({
       instanceId,
-      arm: { id: input.arm, stubbed: stubbedStagesOf(input.arm) },
+      arm: { id: input.arm, stubbed: anyStubbedStagesOf(input.arm) },
       durationMs: now() - started,
       stage: 'prepare',
     });
@@ -157,7 +170,9 @@ export async function runInstance(input: RunInstanceInput): Promise<AblationOutc
   let outcome: AblationOutcome;
   let removed: boolean;
   try {
-    const arm = buildAblationArm(input.arm, prepared.stages, MEASUREMENT_ONLY);
+    const arm = isOneTaskArmId(input.arm)
+      ? buildOneTaskArm(input.arm, prepared.stages, MEASUREMENT_ONLY, { writePaths: input.writePaths ?? [] })
+      : buildAblationArm(input.arm, prepared.stages, MEASUREMENT_ONLY);
     let result: DevPipelineResult | undefined;
     try {
       result = await run(composeTask(instance), arm.stages, options);

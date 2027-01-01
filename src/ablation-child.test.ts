@@ -36,6 +36,17 @@ describe('parseJob', () => {
     expect(JSON.stringify(job)).not.toContain('ANSWER');
   });
 
+  it('takes write paths for a one-task arm, and only for one', () => {
+    const job = parseJob({ ...JOB, arm: 'single-shot', writePaths: ['src', 'README.md'] });
+    expect(job.arm).toBe('single-shot');
+    expect(job.writePaths).toEqual(['src', 'README.md']);
+    expect(() => parseJob({ ...JOB, arm: 'single-shot' })).toThrow(/needs write paths/);
+    expect(() => parseJob({ ...JOB, writePaths: ['src'] })).toThrow(/no other arm takes them/);
+    expect(() => parseJob({ ...JOB, arm: 'single-shot', writePaths: 'src' })).toThrow(/list of names/);
+    expect(() => parseJob({ ...JOB, arm: 'single-shot', writePaths: ['src', 1] })).toThrow(/list of names/);
+    expect('writePaths' in parseJob(JOB)).toBe(false);
+  });
+
   it('keeps only the stage settings a caller may choose', () => {
     const job = parseJob({
       ...JOB,
@@ -56,6 +67,21 @@ describe('parseJob', () => {
 });
 
 describe('runJob', () => {
+  it('hands a one-task arm the write paths of its job', async () => {
+    const run = vi.fn<RunPipeline>(async (task, set) => {
+      const tasks = await set.decompose(await set.plan(task, ''));
+      return { ...result(), tasks: tasks.map((t) => ({ ...t, status: 'done' as const })) };
+    });
+    const out = await runJob(parseJob({ ...JOB, arm: 'single-shot', writePaths: ['src', 'a.py'] }), {
+      buildStages: () => STAGES,
+      run,
+      directory: '/work/checkout',
+    });
+    const made = await (run.mock.calls[0]?.[1] as DevPipelineStages).decompose('x');
+    expect(made[0]?.writeTargets).toEqual({ kind: 'workspace-relative', paths: ['src', 'a.py'] });
+    expect(out.record.arm).toBe('single-shot');
+  });
+
   it('builds the stages on the given directory and runs the arm there', async () => {
     const buildStages = vi.fn((_config: AgentExecutorConfig) => STAGES);
     const run = vi.fn<RunPipeline>(() => Promise.resolve(result()));

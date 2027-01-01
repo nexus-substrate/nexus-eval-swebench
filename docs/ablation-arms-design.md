@@ -3,15 +3,21 @@
 **Status: a plan, with two of its three open choices answered on 2027-01-01
 (see the end); the time limit is open. The three arms are built in
 `src/arms.ts` (`buildOneTaskArm`, `writePathsOf`) with tests on fake stages, and
-wired to nothing: no command accepts them, and the harness does not yet list a
-checkout's top-level names for them. A run record can now name their stubs and
-carry the write scope a run was given (how many paths, how many names left
-out). That field is never taken from the child process; nothing passes a value
-for it yet, so every record today says unmeasured. A record's stub list comes
+not reachable from any command: the batch command and the scoring commands
+still accept only the four older arms. Underneath them the process runner can
+now run one. Before any agent starts, the parent process lists the checkout's
+top-level names (plain files and directories only; a link is left out),
+works out the write paths, and refuses the run when there is no path or more
+than the limit, recording which of the two it was. A name that is not text is
+left out, and a checkout with more than 4096 top-level names is refused without
+being listed. It passes the paths to the child and records the
+write scope itself (how many paths, how many names left out); that field is
+never taken from the child. With decompose stubbed the record takes a task
+count only when it is one task. A record's stub list comes
 from the arm's name, and what a child says of the plan, the vote rounds and the
 review rounds is held to what its arm could have done. Other things a child
 reports (that the run completed, that the security scan ran and passed, its
-task counts) are still the child's word in every arm. None has run and no model has been called, and
+task counts where decompose is real) are still the child's word in every arm. None has run and no model has been called, and
 nothing here authorises a run or a model call.** What this page says about the pipeline was read by review
 agents in the nexus-agents source on its main branch on 2027-01-01, and in
 `src/arms.ts` and `src/ablation-runner.ts` here. Nothing was run to confirm it.
@@ -163,6 +169,21 @@ approved plan. Research, plan and vote are real.
   vote stub marks it approved inside the pipeline. No stage cleans task text in
   any arm, so the trust level does not change, but nothing has looked at the
   text either. The runs stay inside the machine the runbook describes.
+
+## A refusal is not a failed run
+
+A repository can make a one-task arm unrunnable where the other arms run: more
+than 256 top-level names, or nothing but names that are left out. Such a run is
+recorded as refused, with the reason and the counts, and it has an empty patch
+like a run that produced nothing. A table of results must therefore count
+refusals by arm and compare arms only on the tasks that ran in all of them;
+otherwise a one-task arm is marked down for tasks it was never given. The
+scoring preparation does not do this yet: it treats a refused line as an empty
+patch.
+
+The names that are taken go into the implement stage's prompt as they are,
+spaces and punctuation included, and a repository chooses its own names. They
+are one more piece of untrusted text in that prompt, beside the task text.
 
 ## Found on the way, about an arm that exists
 
