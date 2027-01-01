@@ -3,15 +3,19 @@
 **Status: a plan, with two of its three open choices answered on 2027-01-01
 (see the end); the time limit is open. The three arms are built in
 `src/arms.ts` (`buildOneTaskArm`, `writePathsOf`) with tests on fake stages, and
-wired to nothing: no command accepts them, and the harness does not yet list a
-checkout's top-level names for them. A run record can now name their stubs and
-carry the write scope a run was given (how many paths, how many names left
-out). That field is never taken from the child process; nothing passes a value
-for it yet, so every record today says unmeasured. A record's stub list comes
+not reachable from any command: the batch command and the scoring commands
+still accept only the four older arms. Underneath them the process runner can
+now run one. Before any agent starts, the parent process lists the checkout's
+top-level names (plain files and directories only; a link is left out),
+decides the write paths, and refuses the run, recording why, when there is no
+path or more than the limit. It passes the paths to the child and records the
+write scope itself (how many paths, how many names left out); that field is
+never taken from the child. With decompose stubbed the record takes a task
+count only when it is one task. A record's stub list comes
 from the arm's name, and what a child says of the plan, the vote rounds and the
 review rounds is held to what its arm could have done. Other things a child
 reports (that the run completed, that the security scan ran and passed, its
-task counts) are still the child's word in every arm. None has run and no model has been called, and
+task counts where decompose is real) are still the child's word in every arm. None has run and no model has been called, and
 nothing here authorises a run or a model call.** What this page says about the pipeline was read by review
 agents in the nexus-agents source on its main branch on 2027-01-01, and in
 `src/arms.ts` and `src/ablation-runner.ts` here. Nothing was run to confirm it.

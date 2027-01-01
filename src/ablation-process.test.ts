@@ -5,6 +5,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -23,6 +24,7 @@ import {
   findAgentFiles,
   readOutcome,
 } from './ablation-process.js';
+import { MAX_WRITE_PATHS } from './arms.js';
 import type { SweBenchInstance } from './types.js';
 
 const BASE = 'a'.repeat(40);
@@ -145,10 +147,17 @@ describe('readOutcome', () => {
   });
 
   it('refuses to read an outcome for an arm it does not know', () => {
-    for (const arm of ['constructor', '__proto__', 'toString', 'single-shot', '']) {
+    for (const arm of ['constructor', '__proto__', 'toString', 'nope', '']) {
       const text = written({ arm, planStatus: 'approved', voteIterations: 7 });
       expect(() => readOutcome(text, { ...CONTEXT, arm: arm as 'full' }), arm).toThrow(/does not know/);
     }
+  });
+
+  it('will not read an outcome of a one-task arm unless the parent says what it was given', () => {
+    const text = written({ arm: 'single-shot' });
+    expect(() => readOutcome(text, { ...CONTEXT, arm: 'single-shot' })).toThrow(/without its write scope/);
+    const out = readOutcome(text, { ...CONTEXT, arm: 'single-shot', writeScope: { paths: 1, leftOut: 0 } });
+    expect(out?.record.stubbed).toEqual(['research', 'plan', 'vote', 'decompose', 'qaReview']);
   });
 
   it('drops fields it does not know and values of the wrong kind', () => {
@@ -513,12 +522,120 @@ describe('createProcessRunner', () => {
         return cloneWith()(...args);
       },
     });
-    for (const arm of ['single-shot', 'minus-decompose', 'constructor', '__proto__', '../x', '']) {
+    for (const arm of ['nope', 'constructor', '__proto__', '../x', '']) {
       await expect(run({ instance: INSTANCE, arm: arm as 'full' }), arm).rejects.toThrow(
         /arm this runner does not know/,
       );
     }
     expect(cloned).toBe(0);
+  });
+
+  describe('one-task arms', () => {
+    /** A child that reports what it was sent and claims what a one-task arm could not have done. */
+    const CLAIMS = `
+      fs.writeFileSync(${JSON.stringify('SEEN')}.replace('SEEN', process.env.SEEN_FILE ?? '/dev/null'), JSON.stringify({ job }));
+      write({
+        prediction: { instance_id: job.instanceId, model_name_or_path: 'x', model_patch: 'diff\\n' },
+        record: { instanceId: job.instanceId, arm: job.arm, patchStatus: 'changes', baseSha: job.baseCommit,
+          pipelineThrew: false, errorStage: 'none', planStatus: 'approved', voteIterations: 2, qaIterations: 3,
+          taskCounts: { pending: 0, in_progress: 0, review: 0, done: 5, rejected: 0 },
+          writeScope: { paths: 999, leftOut: 0 }, stubbed: [] },
+      });`;
+
+    function seen<T>(run: () => Promise<T>): Promise<{ out: T; job: Record<string, unknown> | undefined }> {
+      const seenFile = join(root, `seen-${String(childCount)}-${String(Date.now())}.json`);
+      process.env['SEEN_FILE'] = seenFile;
+      return run()
+        .then((out) => ({
+          out,
+          job: existsSync(seenFile)
+            ? (JSON.parse(readFileSync(seenFile, 'utf8')) as { job: Record<string, unknown> }).job
+            : undefined,
+        }))
+        .finally(() => {
+          delete process.env['SEEN_FILE'];
+        });
+    }
+
+    it('gives the one task the top-level names of the checkout, and records how many', async () => {
+      const clone = vi.fn<CloneInstance>((_checkout, parent) => {
+        checkout = join(parent ?? root, 'repo');
+        mkdirSync(checkout);
+        mkdirSync(join(checkout, 'src'));
+        mkdirSync(join(checkout, '.git'));
+        mkdirSync(join(checkout, '.github'));
+        writeFileSync(join(checkout, 'README.md'), 'x');
+        symlinkSync('/etc', join(checkout, 'linked'));
+        return Promise.resolve({
+          directory: checkout,
+          dispose: () => {
+            rmSync(checkout, { recursive: true, force: true });
+            return Promise.resolve();
+          },
+        });
+      });
+      const run = runner({ clone, childEntry: child(CLAIMS) });
+      const { out, job } = await seen(() => run({ instance: INSTANCE, arm: 'single-shot' }));
+      expect(job?.['writePaths']).toEqual(['README.md', 'src']);
+      expect(job?.['arm']).toBe('single-shot');
+      // Two paths given; .git, .github and the link left out.
+      expect(out.record.writeScope).toEqual({ paths: 2, leftOut: 3 });
+      expect(out.record.arm).toBe('single-shot');
+      expect(out.record.stubbed).toEqual(['research', 'plan', 'vote', 'decompose', 'qaReview']);
+      // What the child claimed for stages this arm stubbed is not taken.
+      expect(out.record.planStatus).toBe('stubbed');
+      expect(out.record.voteIterations).toBe(UNMEASURED);
+      expect(out.record.qaIterations).toBe(UNMEASURED);
+      expect(out.record.taskCounts).toBe(UNMEASURED);
+      expect(out.prediction.model_name_or_path).toBe('nexus-agents+single-shot');
+    });
+
+    it('takes the task count of an arm with decompose stubbed only when it is one task', async () => {
+      const ONE = CLAIMS.replace('done: 5', 'done: 1');
+      const run = runner({ clone: cloneWith(['a.py']), childEntry: child(ONE) });
+      const out = await run({ instance: INSTANCE, arm: 'worker-verifier' });
+      expect(out.record.taskCounts).toEqual({ pending: 0, in_progress: 0, review: 0, done: 1, rejected: 0 });
+      // The review is real in this arm, so its rounds are the child's to report.
+      expect(out.record.qaIterations).toBe(3);
+      expect(out.record.voteIterations).toBe(UNMEASURED);
+    });
+
+    it('refuses, without starting a child, a checkout with nothing the task may write', async () => {
+      const clone = vi.fn<CloneInstance>((_checkout, parent) => {
+        checkout = join(parent ?? root, 'repo');
+        mkdirSync(checkout);
+        mkdirSync(join(checkout, '.git'));
+        return Promise.resolve({
+          directory: checkout,
+          dispose: () => Promise.resolve(rmSync(checkout, { recursive: true, force: true })),
+        });
+      });
+      const run = runner({ clone, childEntry: child(CLAIMS) });
+      const { out, job } = await seen(() => run({ instance: INSTANCE, arm: 'single-shot' }));
+      expect(job).toBeUndefined();
+      expect(out.record.errorStage).toBe('refused');
+      expect(out.record.pipelineThrew).toBe(true);
+      expect(out.record.writeScope).toEqual({ paths: 0, leftOut: 1 });
+      expect(out.prediction.model_patch).toBe('');
+      expect(readdirSync(workRoot)).toEqual([]);
+    });
+
+    it('refuses a checkout with more names than a task may be given, instead of cutting the list', async () => {
+      const many = Array.from({ length: MAX_WRITE_PATHS + 1 }, (_, n) => `f${String(n)}.py`);
+      const run = runner({ clone: cloneWith(many), childEntry: child(CLAIMS) });
+      const { out, job } = await seen(() => run({ instance: INSTANCE, arm: 'minus-decompose' }));
+      expect(job).toBeUndefined();
+      expect(out.record.errorStage).toBe('refused');
+      expect(out.record.writeScope).toEqual({ paths: MAX_WRITE_PATHS + 1, leftOut: 0 });
+    });
+
+    it('sends no write paths, and records no write scope, for an arm that is not a one-task arm', async () => {
+      const run = runner({ clone: cloneWith(['a.py']), childEntry: child(CLAIMS) });
+      const { out, job } = await seen(() => run({ instance: INSTANCE, arm: 'full' }));
+      expect(job !== undefined && 'writePaths' in job).toBe(false);
+      expect(out.record.writeScope).toBe(UNMEASURED);
+      expect(out.record.taskCounts).toEqual({ pending: 0, in_progress: 0, review: 0, done: 5, rejected: 0 });
+    });
   });
 
   it('refuses an unknown CLI slot when it is built, before any run', () => {

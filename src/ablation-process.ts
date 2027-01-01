@@ -24,7 +24,7 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createWriteStream, existsSync } from 'node:fs';
+import { createWriteStream, existsSync, readdirSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -57,7 +57,14 @@ import {
   planStatusUnderArm,
 } from './ablation-record.js';
 import type { RunOptions } from './ablation-runner.js';
-import { type ArmId, isArmId, stubbedStagesOf } from './arms.js';
+import {
+  type AnyArmId,
+  MAX_WRITE_PATHS,
+  anyStubbedStagesOf,
+  isAnyArmId,
+  isOneTaskArmId,
+  writePathsOf,
+} from './arms.js';
 import type { SweBenchInstance } from './types.js';
 import type { CliName } from 'nexus-agents';
 
@@ -180,7 +187,8 @@ export interface ProcessConfig {
 
 export interface ProcessRunInput {
   readonly instance: SweBenchInstance;
-  readonly arm: ArmId;
+  /** Any arm this harness can build. What a batch may ask for is the batch's to limit. */
+  readonly arm: AnyArmId;
   readonly options?: Omit<RunOptions, 'signal'>;
   /** Stops the child and rejects. A cancelled run is not a result for the instance. */
   readonly signal?: AbortSignal;
@@ -483,9 +491,16 @@ function taskCounts(value: unknown): TaskCounts | Unmeasured {
   return counts;
 }
 
+/** With decompose stubbed there was one task. Counts that say otherwise are not taken. */
+function oneTask(counts: TaskCounts | Unmeasured): TaskCounts | Unmeasured {
+  if (counts === UNMEASURED) return UNMEASURED;
+  const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  return total === 1 ? counts : UNMEASURED;
+}
+
 export interface ReadContext {
   readonly instanceId: string;
-  readonly arm: ArmId;
+  readonly arm: AnyArmId;
   readonly baseCommit: string;
   readonly durationMs: number;
   /** The write scope the parent gave the run. Never taken from the child. */
@@ -527,9 +542,14 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
 
   const securityRan = flag(r['securityRan']);
   // A caller's bug, not a bad outcome: the stubs of an unknown arm would read as none.
-  if (typeof context.arm !== 'string' || !isArmId(context.arm))
+  if (typeof context.arm !== 'string' || !isAnyArmId(context.arm)) {
     throw new Error('an outcome is read for an arm this runner does not know');
-  const stubbed = stubbedStagesOf(context.arm);
+  }
+  // Only the parent knows what a one-task arm was given to write, so it must say.
+  if (isOneTaskArmId(context.arm) && context.writeScope === undefined) {
+    throw new Error('an outcome of a one-task arm is read without its write scope');
+  }
+  const stubbed = anyStubbedStagesOf(context.arm);
   // A stage that was stubbed did not run, whatever the child says of it.
   const voteStubbed = stubbed.includes('vote');
   const planStatus = oneOf(r['planStatus'], PLAN_STATUSES) ?? UNMEASURED;
@@ -551,7 +571,9 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
     planStatus: planStatusUnderArm(planStatus, voteStubbed),
     voteIterations: voteStubbed ? UNMEASURED : count(r['voteIterations']),
     qaIterations: stubbed.includes('qaReview') ? UNMEASURED : count(r['qaIterations']),
-    taskCounts: taskCounts(r['taskCounts']),
+    taskCounts: stubbed.includes('decompose')
+      ? oneTask(taskCounts(r['taskCounts']))
+      : taskCounts(r['taskCounts']),
     securityRan,
     ...(securityRan === true && typeof r['securityPassed'] === 'boolean'
       ? { securityPassed: r['securityPassed'] }
@@ -611,6 +633,18 @@ export function findAgentFiles(directory: string): { settings: string[]; instruc
   return { settings: present(AGENT_SETTINGS), instructions: present(AGENT_INSTRUCTIONS) };
 }
 
+/**
+ * The names at the top of a checkout that a one-task arm's task may write, and
+ * how many were left out. Only plain files and directories are taken: a link,
+ * or anything else, is counted as left out and never followed.
+ */
+export function topLevelWritePaths(directory: string): { paths: string[]; scope: WriteScope } {
+  const entries = readdirSync(directory, { withFileTypes: true });
+  const taken = entries.filter((entry) => entry.isFile() || entry.isDirectory()).map((entry) => entry.name);
+  const { paths, leftOut } = writePathsOf(taken);
+  return { paths, scope: { paths: paths.length, leftOut: leftOut + (entries.length - taken.length) } };
+}
+
 /** Returns a function that runs one instance through one arm in a process of its own. */
 export function createProcessRunner(
   config: ProcessConfig,
@@ -629,7 +663,7 @@ export function createProcessRunner(
     const { instanceId, repo, baseCommit, problemStatement } = instance;
     assertInstanceId(instanceId);
     // The arm names a log file and picks the stubs, so a name from outside the list goes no further.
-    if (typeof arm !== 'string' || !isArmId(arm))
+    if (typeof arm !== 'string' || !isAnyArmId(arm))
       throw new Error('a run names an arm this runner does not know');
     const started = now();
     const stamp = (outcome: AblationOutcome, extra: Partial<AblationRecord>): AblationOutcome => ({
@@ -645,12 +679,13 @@ export function createProcessRunner(
     });
     const kept = (logKept: boolean | undefined): Partial<AblationRecord> =>
       logKept === undefined ? {} : { logKept };
-    const errored = (stage: 'prepare' | 'timeout' | 'refused'): AblationOutcome =>
+    const errored = (stage: 'prepare' | 'timeout' | 'refused', writeScope?: WriteScope): AblationOutcome =>
       buildErroredOutcome({
         instanceId,
-        arm: { id: arm, stubbed: stubbedStagesOf(arm) },
+        arm: { id: arm, stubbed: anyStubbedStagesOf(arm) },
         durationMs: now() - started,
         stage,
+        ...(writeScope !== undefined ? { writeScope } : {}),
       });
 
     if (config.home !== undefined) await assertHome(config.home, config.isolation);
@@ -689,8 +724,17 @@ export function createProcessRunner(
       }
       const agentFiles = findAgentFiles(cloned.directory);
       const found = [...agentFiles.settings, ...agentFiles.instructions];
+      // Decided here, before any agent runs, from the checkout as it was cloned.
+      const writable = isOneTaskArmId(arm) ? topLevelWritePaths(cloned.directory) : undefined;
+      const scope = writable?.scope;
       if (agentFiles.settings.length > 0) {
-        outcome = stamp(errored('refused'), { agentFiles: found });
+        outcome = stamp(errored('refused', scope), { agentFiles: found });
+      } else if (
+        writable !== undefined &&
+        (writable.paths.length === 0 || writable.paths.length > MAX_WRITE_PATHS)
+      ) {
+        // No path to give the one task, or more than it may be given: the arm cannot run on this checkout.
+        outcome = stamp(errored('refused', scope), { agentFiles: found });
       } else {
         for (const path of [dirs.data, dirs.tmp, ...(config.home === undefined ? [dirs.home] : [])]) {
           await mkdir(path, { mode: 0o700 });
@@ -701,6 +745,7 @@ export function createProcessRunner(
           baseCommit,
           problemStatement,
           arm,
+          ...(writable !== undefined ? { writePaths: writable.paths } : {}),
           ...(options !== undefined ? { options } : {}),
           ...(config.stageSettings !== undefined ? { stageSettings: config.stageSettings } : {}),
         };
@@ -716,11 +761,17 @@ export function createProcessRunner(
         });
         if (end === 'aborted') throw new HarnessFaultError('the run was cancelled');
         if (end === 'timeout') {
-          outcome = stamp(errored('timeout'), { agentFiles: found, ...kept(logKept) });
+          outcome = stamp(errored('timeout', scope), { agentFiles: found, ...kept(logKept) });
         } else {
           const read =
             end === 'exited' && output !== ''
-              ? readOutcome(output, { instanceId, arm, baseCommit, durationMs: now() - started })
+              ? readOutcome(output, {
+                  instanceId,
+                  arm,
+                  baseCommit,
+                  durationMs: now() - started,
+                  ...(scope !== undefined ? { writeScope: scope } : {}),
+                })
               : undefined;
           // The runner in the child records a failing pipeline itself, so anything else is a harness fault.
           if (read === undefined)

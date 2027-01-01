@@ -141,6 +141,49 @@ describe('runInstance', () => {
     expect(h.real.vote).not.toHaveBeenCalled();
   });
 
+  it('runs a one-task arm on one task made from the task text, with the paths it was given', async () => {
+    const run = vi.fn<RunPipeline>(async (task, set) => {
+      const plan = await set.plan(task, '');
+      const tasks = await set.decompose(plan);
+      return result({ plan, tasks: tasks.map((t) => ({ ...t, status: 'done' as const })) });
+    });
+    const h = harness(run);
+    const out = await runInstance({
+      instance: INSTANCE,
+      arm: 'single-shot',
+      writePaths: ['src', 'README.md'],
+      ...h,
+    });
+    const handed = run.mock.calls[0]?.[0] ?? '';
+    const made = await (run.mock.calls[0]?.[1] as DevPipelineStages).decompose(handed);
+    expect(made).toHaveLength(1);
+    expect(made[0]?.description).toBe(handed);
+    expect(made[0]?.writeTargets).toEqual({ kind: 'workspace-relative', paths: ['src', 'README.md'] });
+    expect(out.record.arm).toBe('single-shot');
+    expect(out.record.stubbed).toEqual(['research', 'plan', 'vote', 'decompose', 'qaReview']);
+    expect(out.record.planStatus).toBe('stubbed');
+    // The runner does not know how many names were left out; whoever listed the checkout records that.
+    expect(out.record.writeScope).toBe(UNMEASURED);
+    expect(h.real.plan).not.toHaveBeenCalled();
+    expect(h.real.decompose).not.toHaveBeenCalled();
+    expect(h.dispose).toHaveBeenCalledOnce();
+  });
+
+  it('treats a one-task arm with no path as a fault of its caller, not as a failed instance', async () => {
+    const run = vi.fn<RunPipeline>(() => Promise.resolve(result()));
+    const none = harness(run);
+    await expect(runInstance({ instance: INSTANCE, arm: 'single-shot', ...none })).rejects.toThrow(
+      /at least one path/,
+    );
+    const empty = harness(run);
+    await expect(
+      runInstance({ instance: INSTANCE, arm: 'single-shot', writePaths: [], ...empty }),
+    ).rejects.toThrow(/at least one path/);
+    expect(run).not.toHaveBeenCalled();
+    expect(none.dispose).toHaveBeenCalledOnce();
+    expect(empty.dispose).toHaveBeenCalledOnce();
+  });
+
   it('passes only the named options through, whatever else the object holds', async () => {
     const run = vi.fn<RunPipeline>(() => Promise.resolve(result()));
     const signal = new AbortController().signal;

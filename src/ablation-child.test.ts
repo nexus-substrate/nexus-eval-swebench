@@ -36,6 +36,17 @@ describe('parseJob', () => {
     expect(JSON.stringify(job)).not.toContain('ANSWER');
   });
 
+  it('takes write paths for a one-task arm, and only for one', () => {
+    const job = parseJob({ ...JOB, arm: 'single-shot', writePaths: ['src', 'README.md'] });
+    expect(job.arm).toBe('single-shot');
+    expect(job.writePaths).toEqual(['src', 'README.md']);
+    expect(() => parseJob({ ...JOB, arm: 'single-shot' })).toThrow(/needs write paths/);
+    expect(() => parseJob({ ...JOB, writePaths: ['src'] })).toThrow(/no other arm takes them/);
+    expect(() => parseJob({ ...JOB, arm: 'single-shot', writePaths: 'src' })).toThrow(/list of names/);
+    expect(() => parseJob({ ...JOB, arm: 'single-shot', writePaths: ['src', 1] })).toThrow(/list of names/);
+    expect('writePaths' in parseJob(JOB)).toBe(false);
+  });
+
   it('keeps only the stage settings a caller may choose', () => {
     const job = parseJob({
       ...JOB,

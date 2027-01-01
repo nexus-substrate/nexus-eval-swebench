@@ -17,7 +17,7 @@ import type { StageSettings } from './ablation-checkout.js';
 import { pickSettings } from './ablation-checkout.js';
 import type { AblationOutcome } from './ablation-record.js';
 import { type RunOptions, type RunPipeline, runInstance } from './ablation-runner.js';
-import { type ArmId, isArmId } from './arms.js';
+import { type AnyArmId, isAnyArmId, isOneTaskArmId } from './arms.js';
 
 /**
  * The descriptor the child writes its outcome to. The parent opens it as a pipe.
@@ -32,7 +32,9 @@ export interface ChildJob {
   readonly repo: string;
   readonly baseCommit: string;
   readonly problemStatement: string;
-  readonly arm: ArmId;
+  readonly arm: AnyArmId;
+  /** For a one-task arm: the paths its task may write, as the parent decided them. */
+  readonly writePaths?: readonly string[];
   readonly options?: Omit<RunOptions, 'signal'>;
   readonly stageSettings?: StageSettings;
 }
@@ -53,18 +55,29 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** Reads a job from parsed JSON. Unknown fields are dropped, not passed on. */
 export function parseJob(value: unknown): ChildJob {
   if (!isRecord(value)) throw new Error('job must be an object');
-  const { instanceId, repo, baseCommit, problemStatement, arm, options, stageSettings } = value;
+  const { instanceId, repo, baseCommit, problemStatement, arm, writePaths, options, stageSettings } = value;
   if (typeof instanceId !== 'string' || typeof repo !== 'string' || typeof baseCommit !== 'string') {
     throw new Error('job needs instanceId, repo and baseCommit');
   }
   if (typeof problemStatement !== 'string') throw new Error('job needs a problem statement');
-  if (typeof arm !== 'string' || !isArmId(arm)) throw new Error('job names an unknown arm');
+  if (typeof arm !== 'string' || !isAnyArmId(arm)) throw new Error('job names an unknown arm');
+  const paths =
+    Array.isArray(writePaths) && writePaths.every((path) => typeof path === 'string')
+      ? writePaths
+      : undefined;
+  if (writePaths !== undefined && paths === undefined)
+    throw new Error('job write paths must be a list of names');
+  // The paths are the parent's to give. An arm that takes none must not be handed any.
+  if (isOneTaskArmId(arm) !== (paths !== undefined)) {
+    throw new Error('a one-task arm needs write paths, and no other arm takes them');
+  }
   return {
     instanceId,
     repo,
     baseCommit,
     problemStatement,
     arm,
+    ...(paths !== undefined ? { writePaths: paths as readonly string[] } : {}),
     ...(isRecord(options) ? { options: options as Omit<RunOptions, 'signal'> } : {}),
     ...(isRecord(stageSettings) ? { stageSettings: pickSettings(stageSettings as StageSettings) } : {}),
   };
@@ -83,6 +96,7 @@ export function runJob(job: ChildJob, deps: ChildDeps): Promise<AblationOutcome>
       testPatch: '',
     },
     arm: job.arm,
+    ...(job.writePaths !== undefined ? { writePaths: job.writePaths } : {}),
     prepare: () =>
       Promise.resolve({
         stages: deps.buildStages({ ...pickSettings(job.stageSettings), scanTarget: deps.directory }),
