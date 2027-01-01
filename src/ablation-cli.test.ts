@@ -9,6 +9,7 @@ import {
   ABLATION_HELP,
   type AblationCliDeps,
   inContainer,
+  inVm,
   parseAblationArgs,
   parseInstances,
   realPathOf,
@@ -43,6 +44,7 @@ function deps(over: Partial<AblationCliDeps> = {}): { deps: AblationCliDeps; see
     deps: {
       readFile: () => FILE,
       inContainer: () => true,
+      inVm: () => true,
       realPath: (path) => path,
       assertHome: () => Promise.resolve(),
       assertWorkRoot: () => Promise.resolve(),
@@ -383,6 +385,30 @@ describe('runAblationCli', () => {
     expect(seen.output).toBe('');
   });
 
+  it.each([[[]], [['--confirm-model-calls']]])(
+    'refuses a stated virtual machine when no sign of one is found (%j)',
+    async (extra) => {
+      const { deps: d, seen } = deps({ inVm: () => false });
+      await expect(runAblationCli([...BASE, '--isolation', 'vm', ...extra], d)).rejects.toThrow(
+        /no sign of a virtual machine/,
+      );
+      expect(seen.runnerConfigs).toEqual([]);
+      expect(seen.output).toBe('');
+    },
+  );
+
+  it('runs in a virtual machine without asking about a container, and says so', async () => {
+    const { deps: d, seen } = deps({ inContainer: () => false });
+    expect(await runAblationCli([...BASE, '--isolation', 'vm', '--home', '/h'], d)).toBe(0);
+    expect(seen.runnerConfigs[0]).toMatchObject({ isolation: 'vm', home: '/h' });
+    expect(seen.output).toContain('isolation: vm');
+  });
+
+  it('does not ask about a virtual machine for a container', async () => {
+    const { deps: d } = deps({ inVm: () => false });
+    expect(await runAblationCli(ARGS, d)).toBe(0);
+  });
+
   it('does not ask about a container for another isolation', async () => {
     const { deps: d } = deps({ inContainer: () => false });
     expect(await runAblationCli([...BASE, '--isolation', 'dedicated-user'], d)).toBe(0);
@@ -443,5 +469,53 @@ describe('realPathOf', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('inVm', () => {
+  const cpu = (flags: string): string => `processor\t: 0\nflags\t\t: ${flags}\nbogomips\t: 1\n`;
+
+  it('takes the hypervisor flag as a sign', () => {
+    expect(
+      inVm(
+        () => cpu('fpu vme hypervisor lahf_lm'),
+        () => false,
+      ),
+    ).toBe(true);
+  });
+
+  it('takes the hypervisor entry as a sign', () => {
+    expect(
+      inVm(
+        () => cpu('fpu vme'),
+        (path) => path === '/sys/hypervisor/type',
+      ),
+    ).toBe(true);
+  });
+
+  it('finds no sign on a machine that only hosts virtual machines', () => {
+    expect(
+      inVm(
+        () => cpu('fpu vme vmx svm'),
+        () => false,
+      ),
+    ).toBe(false);
+    expect(
+      inVm(
+        () => 'model name\t: hypervisor edition\n',
+        () => false,
+      ),
+    ).toBe(false);
+  });
+
+  it('finds no sign when the processor list cannot be read', () => {
+    expect(
+      inVm(
+        () => {
+          throw new Error('ENOENT');
+        },
+        () => false,
+      ),
+    ).toBe(false);
   });
 });

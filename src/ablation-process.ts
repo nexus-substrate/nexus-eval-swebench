@@ -524,15 +524,16 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
 /**
  * A home directory named by the caller must exist, and must not be the
  * operator's own or hold push access, unless the caller has accepted that
- * exposure by name. In a container the operator's own home is allowed, since
- * the container's home is the one made for the run; push access is still refused.
+ * exposure by name. In a container or a virtual machine made for the runs, the
+ * operator's own home is allowed, since that home is the one made for the run;
+ * push access is still refused.
  */
 export async function assertHome(home: string, isolation: Isolation): Promise<void> {
   const real = await realpath(home);
   if (isolation === 'login-exposure-accepted') return;
   // The operator's home may not resolve; then it cannot be the same directory.
   const own = await realpath(homedir()).catch(() => undefined);
-  if (real === own && isolation !== 'container') {
+  if (real === own && isolation !== 'container' && isolation !== 'vm') {
     throw new Error("the home directory for a run must not be the operator's own");
   }
   const found = PUSH_ACCESS.filter((name) => existsSync(join(real, name)));
@@ -552,7 +553,7 @@ export function createProcessRunner(
   config: ProcessConfig,
 ): (input: ProcessRunInput) => Promise<AblationOutcome> {
   if (!(ISOLATIONS as readonly string[]).includes(config.isolation)) {
-    throw new Error('a run needs a stated isolation: container, dedicated-user or login-exposure-accepted');
+    throw new Error(`a run needs a stated isolation: ${ISOLATIONS.join(', ')}`);
   }
   const now = config.now ?? Date.now;
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;

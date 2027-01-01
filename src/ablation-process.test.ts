@@ -717,7 +717,12 @@ describe('createProcessRunner', () => {
         // In a container the home is the one made for the run.
         const out = await runner({ home, isolation: 'container' })({ instance: INSTANCE, arm: 'full' });
         expect(out.record.homeSupplied).toBe(true);
+        const inVm = await runner({ home, isolation: 'vm' })({ instance: INSTANCE, arm: 'full' });
+        expect(inVm.record.isolation).toBe('vm');
         mkdirSync(join(home, '.ssh'));
+        await expect(runner({ home, isolation: 'vm' })({ instance: INSTANCE, arm: 'full' })).rejects.toThrow(
+          /push access: \.ssh/,
+        );
         await expect(
           runner({ home, isolation: 'container' })({ instance: INSTANCE, arm: 'full' }),
         ).rejects.toThrow(/push access: \.ssh/);

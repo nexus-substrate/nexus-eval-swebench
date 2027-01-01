@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import { runBatch } from './ablation-batch.js';
 import { assertOutsideRepository, createClone } from './ablation-checkout.js';
-import { inContainer, readText, realPathOf, runAblationCli } from './ablation-cli.js';
+import { inContainer, inVm, readText, realPathOf, runAblationCli } from './ablation-cli.js';
 import { mirrorPath } from './ablation-mirror.js';
 import { assertHome, createProcessRunner } from './ablation-process.js';
 
@@ -35,6 +35,7 @@ try {
   const code = await runAblationCli(process.argv.slice(2), {
     readFile: readText,
     inContainer: () => inContainer(),
+    inVm: () => inVm(),
     realPath: realPathOf,
     assertHome,
     exists: existsSync,

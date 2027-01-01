@@ -30,8 +30,9 @@ Required:
   --arms <list>           Comma-separated: ${ARM_IDS.join(', ')}.
   --out <dir>             Output directory (outcomes, records, predictions, manifest).
   --work-root <dir>       Scratch directory for checkouts. Must not be inside a repository.
-  --isolation <kind>      ${ISOLATIONS.join(' | ')}. 'container' is refused when no
-                          sign of a container is found (a guard against accidents, not a proof).
+  --isolation <kind>      ${ISOLATIONS.join(' | ')}.
+                          'container' and 'vm' are refused when no sign of one is found
+                          (a guard against accidents, not a proof).
 
 Options:
   --mirror <dir>          Take repositories from this local mirror instead of GitHub. Build it with
@@ -72,6 +73,8 @@ export interface AblationCliDeps {
   readonly readFile: (path: string) => string;
   /** True when this process runs inside a container. */
   readonly inContainer: () => boolean;
+  /** True when this process runs inside a virtual machine. */
+  readonly inVm: () => boolean;
   /** The path with links followed, as far as it exists. */
   readonly realPath: (path: string) => string;
   /** Refuses a home directory that is missing or holds push access. `assertHome` in a real run. */
@@ -103,6 +106,23 @@ export function inContainer(
   return (
     exists('/.dockerenv') || exists('/run/.containerenv') || (env['KUBERNETES_SERVICE_HOST'] ?? '') !== ''
   );
+}
+
+/**
+ * Looks for a sign of a virtual machine: the flag a hypervisor sets on the
+ * guest's processors, or the hypervisor entry Linux shows. A machine that
+ * hosts virtual machines does not have them. It guards against accidents only.
+ */
+export function inVm(
+  read: (path: string) => string = (path) => readFileSync(path, 'utf8'),
+  exists: (path: string) => boolean = existsSync,
+): boolean {
+  if (exists('/sys/hypervisor/type')) return true;
+  try {
+    return /^flags\s*:.*\bhypervisor\b/m.test(read('/proc/cpuinfo'));
+  } catch {
+    return false;
+  }
 }
 
 /** Follows links in the part of a path that exists, and keeps the rest as written. */
@@ -331,6 +351,12 @@ export async function runAblationCli(args: readonly string[], deps: AblationCliD
     throw new Error(
       '--isolation container was stated, but no sign of a container was found ' +
         '(no /.dockerenv, no /run/.containerenv, no KUBERNETES_SERVICE_HOST)',
+    );
+  }
+  if (plan.isolation === 'vm' && !deps.inVm()) {
+    throw new Error(
+      '--isolation vm was stated, but no sign of a virtual machine was found ' +
+        '(no hypervisor flag in /proc/cpuinfo, no /sys/hypervisor/type)',
     );
   }
   // Everything is checked before anything is printed, so a refused setting stops a dry run too.
