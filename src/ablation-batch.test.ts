@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -68,7 +69,7 @@ describe('runBatch', () => {
   it('runs every instance on every arm, arm by arm, and writes the files', async () => {
     const runOne = fakeRun();
     const summary = await runBatch({ instances: [A, B], arms: ARMS, runOne, outDir });
-    expect(summary).toEqual({ ran: 4, skipped: 0, cancelled: false });
+    expect(summary).toMatchObject({ ran: 4, skipped: 0, cancelled: false });
     expect(runOne.mock.calls.map(([call]) => `${call.arm}:${call.instance.instanceId}`)).toEqual([
       'full:a__a-1',
       'full:b__b-2',
@@ -101,7 +102,7 @@ describe('runBatch', () => {
 
     const second = fakeRun();
     const summary = await runBatch({ instances: [A, B], arms: ARMS, runOne: second, outDir });
-    expect(summary).toEqual({ ran: 3, skipped: 1, cancelled: false });
+    expect(summary).toMatchObject({ ran: 3, skipped: 1, cancelled: false });
     expect(second.mock.calls.map(([call]) => `${call.arm}:${call.instance.instanceId}`)).not.toContain(
       'full:a__a-1',
     );
@@ -120,7 +121,7 @@ describe('runBatch', () => {
     await runBatch({ instances: [A, B], arms: ARMS, runOne: fakeRun(), outDir });
     const again = fakeRun();
     const summary = await runBatch({ instances: [B, A], arms: ['minus-qa', 'full'], runOne: again, outDir });
-    expect(summary).toEqual({ ran: 0, skipped: 4, cancelled: false });
+    expect(summary).toMatchObject({ ran: 0, skipped: 4, cancelled: false });
     expect(again).not.toHaveBeenCalled();
   });
 
@@ -132,7 +133,7 @@ describe('runBatch', () => {
     writeFileSync(file, `${first}{"prediction":{"instance_id":"b__b-2","model_pa`);
     const again = fakeRun();
     const summary = await runBatch({ instances: [A, B], arms: ['full'], runOne: again, outDir });
-    expect(summary).toEqual({ ran: 1, skipped: 1, cancelled: false });
+    expect(summary).toMatchObject({ ran: 1, skipped: 1, cancelled: false });
     expect(again.mock.calls.map(([call]) => call.instance.instanceId)).toEqual(['b__b-2']);
     expect(lines(file)).toHaveLength(2);
     expect(
@@ -286,6 +287,139 @@ describe('runBatch', () => {
     );
   });
 
+  describe('the fingerprint of the outcomes file', () => {
+    const sha = (text: string | Buffer): string => createHash('sha256').update(text).digest('hex');
+
+    it('is returned for the file as the call left it', async () => {
+      const summary = await runBatch({ instances: [A, B], arms: ['full'], runOne: fakeRun(), outDir });
+      expect(summary.outcomesSha256).toBe(sha(readFileSync(join(outDir, 'outcomes.jsonl'))));
+      expect(summary.outcomesTampered).toBe(false);
+    });
+
+    it('is that of nothing when the batch was cancelled before any run', async () => {
+      const stop = new AbortController();
+      stop.abort();
+      const summary = await runBatch({
+        instances: [A],
+        arms: ['full'],
+        runOne: fakeRun(),
+        outDir,
+        signal: stop.signal,
+      });
+      expect(summary.outcomesSha256).toBe(sha(''));
+    });
+
+    it('lets a batch go on when the file still has the expected one', async () => {
+      const first = await runBatch({ instances: [A], arms: ARMS, runOne: fakeRun(), outDir });
+      const again = await runBatch({
+        instances: [A],
+        arms: ARMS,
+        runOne: fakeRun(),
+        outDir,
+        expectOutcomesSha256: first.outcomesSha256,
+      });
+      expect(again).toMatchObject({ ran: 0, skipped: 2, outcomesSha256: first.outcomesSha256 });
+    });
+
+    it('refuses to go on when the file was changed, and runs nothing', async () => {
+      const first = await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+      const file = join(outDir, 'outcomes.jsonl');
+      // A well-formed line, as a run that can write to the directory could forge it.
+      writeFileSync(file, readFileSync(file, 'utf8').replace('patch full', 'forged  xx'));
+      const runOne = fakeRun();
+      await expect(
+        runBatch({
+          instances: [A],
+          arms: ['full'],
+          runOne,
+          outDir,
+          expectOutcomesSha256: first.outcomesSha256,
+        }),
+      ).rejects.toThrow(/has fingerprint [0-9a-f]{64}, not the expected one/);
+      expect(runOne).not.toHaveBeenCalled();
+      expect(existsSync(join(outDir, 'lock'))).toBe(false);
+    });
+
+    it('checks the expected one against the file as found, before a cut-short line is dropped', async () => {
+      const first = await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+      const file = join(outDir, 'outcomes.jsonl');
+      writeFileSync(file, `${readFileSync(file, 'utf8')}{"cut":`);
+      await expect(
+        runBatch({
+          instances: [A],
+          arms: ['full'],
+          runOne: fakeRun(),
+          outDir,
+          expectOutcomesSha256: first.outcomesSha256,
+        }),
+      ).rejects.toThrow(/not the expected one/);
+      // Nothing was cut from the file by the refused call.
+      expect(readFileSync(file, 'utf8').endsWith('{"cut":')).toBe(true);
+    });
+
+    it('says so when a run changed an earlier line while the batch was going', async () => {
+      const file = join(outDir, 'outcomes.jsonl');
+      const runOne = vi.fn<RunOne>(async (input) => {
+        if (input.instance.instanceId === B.instanceId) {
+          writeFileSync(file, readFileSync(file, 'utf8').replace('patch full a__a-1', 'forged     a__a-1'));
+        }
+        return fakeRun()(input);
+      });
+      const summary = await runBatch({ instances: [A, B], arms: ['full'], runOne, outDir });
+      expect(summary.outcomesTampered).toBe(true);
+      expect(summary.outcomesSha256).not.toBe(sha(readFileSync(file)));
+    });
+
+    it('covers the lines an earlier call wrote as well as its own', async () => {
+      const stop = new AbortController();
+      const first = vi.fn<RunOne>((input) => {
+        if (input.instance.instanceId === B.instanceId) {
+          stop.abort();
+          return Promise.reject(new Error('cancelled'));
+        }
+        return fakeRun()(input);
+      });
+      const cut = await runBatch({
+        instances: [A, B],
+        arms: ['full'],
+        runOne: first,
+        outDir,
+        signal: stop.signal,
+      });
+      expect(cut).toMatchObject({ ran: 1, cancelled: true, outcomesTampered: false });
+      const summary = await runBatch({ instances: [A, B], arms: ['full'], runOne: fakeRun(), outDir });
+      expect(summary).toMatchObject({ ran: 1, skipped: 1, outcomesTampered: false });
+      expect(summary.outcomesSha256).toBe(sha(readFileSync(join(outDir, 'outcomes.jsonl'))));
+    });
+
+    it('gives the fingerprint with the fault when a call fails', async () => {
+      const runOne = vi.fn<RunOne>(async (input) => {
+        if (input.instance.instanceId === B.instanceId) throw new Error('the harness broke');
+        return fakeRun()(input);
+      });
+      const failed = await runBatch({ instances: [A, B], arms: ['full'], runOne, outDir }).catch(
+        (error: unknown) => error as Error,
+      );
+      expect(failed).toBeInstanceOf(Error);
+      const file = readFileSync(join(outDir, 'outcomes.jsonl'));
+      expect((failed as Error).message).toBe(`the harness broke; outcomes sha256: ${sha(file)}`);
+    });
+
+    it('refuses to go on when the file is gone', async () => {
+      const first = await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+      rmSync(join(outDir, 'outcomes.jsonl'));
+      await expect(
+        runBatch({
+          instances: [A],
+          arms: ['full'],
+          runOne: fakeRun(),
+          outDir,
+          expectOutcomesSha256: first.outcomesSha256,
+        }),
+      ).rejects.toThrow(/not the expected one/);
+    });
+  });
+
   it('refuses a directory another batch is using', async () => {
     let release: () => void = () => undefined;
     const slow = vi.fn<RunOne>(
@@ -300,7 +434,7 @@ describe('runBatch', () => {
       /another batch is using/,
     );
     release();
-    await expect(first).resolves.toEqual({ ran: 1, skipped: 0, cancelled: false });
+    await expect(first).resolves.toMatchObject({ ran: 1, skipped: 0, cancelled: false });
     expect(lines(join(outDir, 'outcomes.jsonl'))).toHaveLength(1);
   });
 
@@ -329,7 +463,7 @@ describe('runBatch', () => {
       outDir,
       signal: controller.signal,
     });
-    expect(summary).toEqual({ ran: 0, skipped: 0, cancelled: true });
+    expect(summary).toMatchObject({ ran: 0, skipped: 0, cancelled: true });
     expect(runOne).toHaveBeenCalledTimes(1);
   });
 
@@ -416,7 +550,7 @@ describe('runBatch', () => {
       outDir,
       signal: controller.signal,
     });
-    expect(summary).toEqual({ ran: 1, skipped: 0, cancelled: true });
+    expect(summary).toMatchObject({ ran: 1, skipped: 0, cancelled: true });
     expect(runOne.mock.calls[0]?.[0].signal).toBe(controller.signal);
   });
 

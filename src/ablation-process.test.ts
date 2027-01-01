@@ -50,6 +50,20 @@ const withPatch = (record: Record<string, unknown> = {}, patch = 'diff\n'): stri
   written({ patchStatus: 'changes', baseSha: BASE, ...record }, patch);
 
 describe('readOutcome', () => {
+  it("ignores a child's claim about what the parent alone knows", () => {
+    const out = readOutcome(
+      withPatch(
+        { logKept: true, isolation: 'container', homeSupplied: true, disabledClis: ['opencode'] },
+        'x',
+      ),
+      CONTEXT,
+    );
+    expect(out?.record.logKept).toBe(UNMEASURED);
+    expect(out?.record.isolation).toBe(UNMEASURED);
+    expect(out?.record.homeSupplied).toBe(UNMEASURED);
+    expect(out?.record.disabledClis).toBe(UNMEASURED);
+  });
+
   it('accepts a well-formed outcome and sets identity, size and timing itself', () => {
     const out = readOutcome(withPatch({ patchBytes: 1, durationMs: 1 }, 'é€'), CONTEXT);
     expect(out?.prediction).toEqual({
@@ -778,6 +792,53 @@ describe('createProcessRunner', () => {
     );
     expect(clone.mock.calls[0]?.[2]).toBe(stop.signal);
     expect(readdirSync(workRoot)).toEqual([]);
+  });
+
+  describe('the log of a run', () => {
+    it('is recorded as kept when it was written', async () => {
+      const logDir = join(root, 'logs');
+      const out = await runner({ logDir, childEntry: child(`process.stderr.write("noted\\n"); ${GOOD}`) })({
+        instance: INSTANCE,
+        arm: 'full',
+      });
+      expect(out.record.logKept).toBe(true);
+      const [name = ''] = readdirSync(logDir);
+      expect(readFileSync(join(logDir, name), 'utf8')).toBe('noted\n');
+    });
+
+    it('is recorded as not kept when it could not be written, and the run still counts', async () => {
+      const logDir = join(root, 'logs');
+      mkdirSync(logDir);
+      const out = await runner({
+        // The directory goes away before the child starts, so the file cannot be made.
+        logDir,
+        clone: vi.fn<CloneInstance>((_checkout, parent) => {
+          rmSync(logDir, { recursive: true });
+          writeFileSync(logDir, 'not a directory');
+          const directory = join(parent ?? root, 'repo');
+          mkdirSync(directory);
+          return Promise.resolve({ directory, dispose: () => Promise.resolve() });
+        }),
+      })({ instance: INSTANCE, arm: 'full' });
+      expect(out.record.errorStage).toBe('none');
+      expect(out.record.logKept).toBe(false);
+    });
+
+    it('is recorded for a run that reached its time limit', async () => {
+      const logDir = join(root, 'logs');
+      const out = await runner({
+        logDir,
+        timeoutMs: 300,
+        childEntry: child('process.stderr.write("still going\\n"); setTimeout(() => {}, 60000);'),
+      })({ instance: INSTANCE, arm: 'full' });
+      expect(out.record.errorStage).toBe('timeout');
+      expect(out.record.logKept).toBe(true);
+    });
+
+    it('is unmeasured when no log directory was named', async () => {
+      const out = await runner()({ instance: INSTANCE, arm: 'full' });
+      expect(out.record.logKept).toBe(UNMEASURED);
+    });
   });
 
   it('records a failed clone as a failed prepare and starts no child', async () => {

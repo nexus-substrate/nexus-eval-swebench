@@ -25,6 +25,7 @@
  * Nothing here calls a model. The function that runs one instance is passed in.
  */
 
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
@@ -57,6 +58,11 @@ export interface BatchInput {
   readonly outDir: string;
   /** Who approved a batch larger than the pilot. Required for one, recorded in the manifest. */
   readonly approvedBy?: string;
+  /**
+   * The fingerprint an earlier call returned for this directory. When given,
+   * the batch refuses to go on unless the outcomes file still has it.
+   */
+  readonly expectOutcomesSha256?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -67,6 +73,19 @@ export interface BatchSummary {
   readonly skipped: number;
   /** True when the batch stopped early because it was cancelled. */
   readonly cancelled: boolean;
+  /**
+   * SHA-256 of the outcomes this call read and wrote, kept in its own memory.
+   * It vouches only for what happens to the file after the call, and only for
+   * an operator who gets it out of the runs' reach: copy the file out and hash
+   * it there. A line printed where the runs can write is not that.
+   */
+  readonly outcomesSha256: string;
+  /**
+   * True when the file at the end of the call was not what the call had read
+   * and written: something else changed it while runs were going. A process
+   * that can read and write this one's memory could hide that.
+   */
+  readonly outcomesTampered: boolean;
 }
 
 interface Manifest {
@@ -149,19 +168,56 @@ function isOutcome(value: unknown): value is AblationOutcome {
  * crash is removed and its run counts as not done. Any other line that is not
  * an outcome of this batch, or that repeats a run, is a fault.
  */
-async function readOutcomes(file: string, wanted: ReadonlySet<string>): Promise<AblationOutcome[]> {
+const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+/** The text of a file of the output directory, or nothing when it is not there. */
+async function readPlain(file: string): Promise<string> {
   let handle: FileHandle;
   try {
     handle = await openPlain(file, constants.O_RDONLY);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return '';
   }
-  let text: string;
   try {
-    text = await handle.readFile('utf8');
+    return await handle.readFile('utf8');
   } finally {
     await handle.close();
+  }
+}
+
+interface ReadOutcomes {
+  readonly outcomes: AblationOutcome[];
+  /** The bytes kept: the file as read, less a last line cut short. */
+  readonly kept: string;
+}
+
+async function readOutcomes(
+  file: string,
+  wanted: ReadonlySet<string>,
+  expected: string | undefined,
+): Promise<ReadOutcomes> {
+  let text = '';
+  try {
+    const handle = await openPlain(file, constants.O_RDONLY);
+    try {
+      text = await handle.readFile('utf8');
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  // Checked on the bytes as found, before anything is cut from them.
+  if (expected !== undefined) {
+    const actual = sha256(text);
+    if (actual !== expected) {
+      throw new Error(
+        `outcomes.jsonl has fingerprint ${actual}, not the expected one. If the last call was killed or ` +
+          'failed it printed none or a different one: check the added lines, then resume with this value ' +
+          'or without an expected one',
+      );
+    }
   }
   if (text !== '' && !text.endsWith('\n')) {
     const whole = text.slice(0, text.lastIndexOf('\n') + 1);
@@ -191,7 +247,7 @@ async function readOutcomes(file: string, wanted: ReadonlySet<string>): Promise<
     seen.add(id);
     outcomes.push(parsed);
   });
-  return outcomes;
+  return { outcomes, kept: text };
 }
 
 /** A directory holds one batch. Starting a different one in it would mix their results. */
@@ -273,7 +329,10 @@ export async function runBatch(input: BatchInput): Promise<BatchSummary> {
     });
     const wanted = new Set(arms.flatMap((arm) => instances.map((i) => key(i.instanceId, arm))));
     const outcomesFile = join(outDir, 'outcomes.jsonl');
-    const outcomes = await readOutcomes(outcomesFile, wanted);
+    const read = await readOutcomes(outcomesFile, wanted, input.expectOutcomesSha256);
+    const { outcomes } = read;
+    // What this call has read and written, kept here where a run cannot rewrite it.
+    const own = createHash('sha256').update(read.kept);
     const done = new Set(outcomes.map((o) => key(o.record.instanceId, o.record.arm)));
 
     // Read afresh each time: the signal can fire while a run is in progress.
@@ -316,7 +375,9 @@ export async function runBatch(input: BatchInput): Promise<BatchSummary> {
             constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT,
           );
           try {
-            await appending.writeFile(`${JSON.stringify(outcome)}\n`);
+            const line = `${JSON.stringify(outcome)}\n`;
+            await appending.writeFile(line);
+            own.update(line);
           } finally {
             await appending.close();
           }
@@ -327,10 +388,14 @@ export async function runBatch(input: BatchInput): Promise<BatchSummary> {
     } catch (error) {
       // The fault that stopped the batch is the one to report, whatever writing the files does.
       await writeDerived(outDir, arms, outcomes).catch(() => undefined);
-      throw error;
+      // A call that fails prints no summary, so the fingerprint to resume with goes with the fault.
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`${message}; outcomes sha256: ${own.digest('hex')}`, { cause: error });
     }
     await writeDerived(outDir, arms, outcomes);
-    return { ran, skipped, cancelled };
+    const outcomesSha256 = own.digest('hex');
+    const outcomesTampered = sha256(await readPlain(outcomesFile)) !== outcomesSha256;
+    return { ran, skipped, cancelled, outcomesSha256, outcomesTampered };
   } finally {
     await lock.close();
     await rm(lockFile, { force: true });

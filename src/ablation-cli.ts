@@ -47,6 +47,9 @@ Options:
   --timeout-ms <n>        Limit for one run. Default: one hour.
   --log-dir <dir>         Keep each run's error output here.
   --quick                 Three voters instead of seven.
+  --expect-outcomes-sha256 <hex>
+                          Resume only if the outcomes file still has this fingerprint,
+                          as an earlier call printed it.
   --approved-by <text>    Who approved a batch larger than ${String(PILOT_LIMIT.instances)} instances x ${String(PILOT_LIMIT.arms)} arms.
   --confirm-model-calls   Start the runs. Without it the plan is printed and nothing runs.
   --help
@@ -69,6 +72,7 @@ export interface AblationPlan {
   readonly logDir?: string;
   readonly quick: boolean;
   readonly approvedBy?: string;
+  readonly expectOutcomesSha256?: string;
   readonly confirmed: boolean;
 }
 
@@ -301,6 +305,7 @@ export function parseAblationArgs(
       'log-dir': { type: 'string' },
       quick: { type: 'boolean', default: false },
       'approved-by': { type: 'string' },
+      'expect-outcomes-sha256': { type: 'string' },
       'confirm-model-calls': { type: 'boolean', default: false },
       help: { type: 'boolean', default: false },
     },
@@ -314,6 +319,10 @@ export function parseAblationArgs(
     throw new Error(`unknown isolation ${JSON.stringify(isolation)}; known: ${ISOLATIONS.join(', ')}`);
   }
   const timeoutMs = parseTimeout(values['timeout-ms']);
+  const expected = values['expect-outcomes-sha256'];
+  if (expected !== undefined && !/^[0-9a-f]{64}$/.test(expected)) {
+    throw new Error('--expect-outcomes-sha256 must be 64 lowercase hex digits');
+  }
   const instancesFile = resolve(required(values.instances, '--instances'));
   return {
     instancesFile,
@@ -329,6 +338,7 @@ export function parseAblationArgs(
     ...(values['log-dir'] !== undefined && { logDir: resolve(values['log-dir']) }),
     quick: values.quick,
     ...(values['approved-by'] !== undefined && { approvedBy: values['approved-by'] }),
+    ...(expected !== undefined && { expectOutcomesSha256: expected }),
     confirmed: values['confirm-model-calls'],
   };
 }
@@ -414,11 +424,20 @@ export async function runAblationCli(args: readonly string[], deps: AblationCliD
     ...batch,
     runOne,
     outDir: plan.outDir,
+    ...(plan.expectOutcomesSha256 !== undefined && { expectOutcomesSha256: plan.expectOutcomesSha256 }),
     ...(deps.signal !== undefined && { signal: deps.signal }),
   });
   deps.write(
     `ran ${String(summary.ran)}, skipped ${String(summary.skipped)}${summary.cancelled ? ', cancelled' : ''}\n`,
   );
+  // For the operator to note somewhere the runs cannot reach.
+  deps.write(`outcomes sha256: ${summary.outcomesSha256}\n`);
+  if (summary.outcomesTampered) {
+    deps.write(
+      'THE OUTCOMES FILE WAS CHANGED DURING THE RUN by something other than this command. Do not use it.\n',
+    );
+    return 4;
+  }
   return summary.cancelled ? 130 : 0;
 }
 
