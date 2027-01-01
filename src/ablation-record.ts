@@ -88,6 +88,11 @@ export interface AblationRecord {
   /** Whether the caller named the home directory the run used. Set by the process runner. */
   readonly homeSupplied: boolean | Unmeasured;
   /**
+   * CLI slots the process runner asked the pipeline to switch off. It is what
+   * was set, not evidence that the pipeline honored it or that no paid API was used.
+   */
+  readonly disabledClis: readonly string[] | Unmeasured;
+  /**
    * What the pipeline said about its own run. Not the SWE-bench verdict. In an
    * arm with a stubbed review it rests on that stub.
    */
@@ -207,6 +212,7 @@ export function buildAblationOutcome(input: RecordInput): AblationOutcome {
     agentFiles: UNMEASURED,
     passedEnv: UNMEASURED,
     homeSupplied: UNMEASURED,
+    disabledClis: UNMEASURED,
     // A run whose capture was tampered with does not get to report success.
     pipelineSelfReportedCompleted: tampered ? false : result.completed,
     planStatus: planStatusOf(result, stubbed.includes('vote')),
@@ -251,6 +257,7 @@ export function buildErroredOutcome(
     agentFiles: UNMEASURED,
     passedEnv: UNMEASURED,
     homeSupplied: UNMEASURED,
+    disabledClis: UNMEASURED,
     pipelineSelfReportedCompleted: UNMEASURED,
     planStatus: UNMEASURED,
     voteIterations: UNMEASURED,

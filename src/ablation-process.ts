@@ -55,13 +55,14 @@ import {
 import type { RunOptions } from './ablation-runner.js';
 import { type ArmId, stubbedStagesOf } from './arms.js';
 import type { SweBenchInstance } from './types.js';
+import type { CliName } from 'nexus-agents';
 
 /** Environment names the child inherits when the caller lists nothing. No login reaches it. */
 export const DEFAULT_PASS_ENV = ['PATH', 'LANG', 'HTTPS_PROXY', 'NO_PROXY', 'SSL_CERT_FILE'] as const;
 
 /** Names that carry push access or change how programs load. Never passed. */
 const REFUSED_ENV =
-  /^(HOME|ENV|BASH_ENV|SSH_AUTH_SOCK|NODE_OPTIONS|NODE_PATH|NODE_AUTH_TOKEN|NPM_TOKEN|CLAUDE_CONFIG_DIR|CODEX_HOME|(GH|GITHUB|GITLAB|GIT|LD|DYLD|XDG|NEXUS|ABLATION)_.*|(NPM|npm)_(CONFIG|config)_.*|PYTHON.*)$/;
+  /^(HOME|ENV|BASH_ENV|SSH_AUTH_SOCK|NODE_OPTIONS|NODE_PATH|NODE_AUTH_TOKEN|NPM_TOKEN|CLAUDE_CONFIG_DIR|CODEX_HOME|GOOGLE_APPLICATION_CREDENTIALS|.*_(API_KEY|AUTH_TOKEN|BASE_URL|API_BASE)|(GH|GITHUB|GITLAB|GIT|LD|DYLD|XDG|NEXUS|ABLATION|OPENROUTER|AWS|CLAUDE_CODE_USE)_.*|(NPM|npm)_(CONFIG|config)_.*|PYTHON.*)$/;
 
 /** Settings directories and files from which a coding CLI may run code or start servers. */
 const AGENT_SETTINGS = [
@@ -78,6 +79,9 @@ const AGENT_SETTINGS = [
   'opencode.jsonc',
   '.aider.conf.yml',
   '.env',
+  'nexus-agents.yaml',
+  'nexus-agents.yml',
+  '.nexus-agents',
 ];
 /** Instruction files a coding CLI may read as guidance. Recorded, not refused. */
 const AGENT_INSTRUCTIONS = [
@@ -126,6 +130,14 @@ export interface ProcessConfig {
   /** Limit for the whole child run, in milliseconds. Defaults to one hour. */
   readonly timeoutMs?: number;
   readonly stageSettings?: StageSettings;
+  /**
+   * CLI slots the pipeline must not use in this run, for example a metered one.
+   * This switches off the CLI only. What keeps a run off a paid API is that no
+   * API key, base address or cloud login name may be passed to the child.
+   * A name that is not a known slot is refused: the pipeline would ignore it,
+   * and the slot would stay in use.
+   */
+  readonly disabledClis?: readonly string[];
   /** Directory for the child's error output, one capped file per run. Not kept when absent. */
   readonly logDir?: string;
   /** Clock in milliseconds. Defaults to `Date.now`. */
@@ -140,6 +152,27 @@ export interface ProcessRunInput {
   readonly signal?: AbortSignal;
 }
 
+/**
+ * The CLI slots nexus-agents knows. It ignores an unknown name in its
+ * disabled list with only a warning, so the check is made here.
+ */
+export const CLI_SLOTS = ['claude', 'gemini', 'codex', 'opencode'] as const satisfies readonly CliName[];
+/** Fails to compile when nexus-agents gains a slot this list lacks. */
+const ALL_SLOTS_LISTED: [Exclude<CliName, (typeof CLI_SLOTS)[number]>] extends [never] ? true : never = true;
+void ALL_SLOTS_LISTED;
+
+/** Checks a list of slots to switch off and returns it without repeats, in slot order. */
+export function checkedDisabledClis(names: readonly string[] | undefined): readonly string[] {
+  const wanted = new Set(names ?? []);
+  for (const name of wanted) {
+    if (!(CLI_SLOTS as readonly string[]).includes(name)) {
+      throw new Error(`unknown CLI slot ${JSON.stringify(name)}; known: ${CLI_SLOTS.join(', ')}`);
+    }
+  }
+  if (wanted.size === CLI_SLOTS.length) throw new Error('every CLI slot is switched off');
+  return CLI_SLOTS.filter((slot) => wanted.has(slot));
+}
+
 /** The directories of one run, all inside one private directory. */
 interface RunDirs {
   readonly root: string;
@@ -149,7 +182,11 @@ interface RunDirs {
 }
 
 /** The child's environment: the listed names, then the settings the harness owns. */
-export function childEnv(dirs: Omit<RunDirs, 'root'>, passEnv: readonly string[]): NodeJS.ProcessEnv {
+export function childEnv(
+  dirs: Omit<RunDirs, 'root'>,
+  passEnv: readonly string[],
+  disabledClis: readonly string[] = [],
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const name of passEnv) {
     if (REFUSED_ENV.test(name)) throw new Error(`environment name ${name} may not be passed to a run`);
@@ -162,6 +199,8 @@ export function childEnv(dirs: Omit<RunDirs, 'root'>, passEnv: readonly string[]
     NEXUS_DATA_DIR: dirs.data,
     // The pipeline's scratch checkout goes here. It must not be inside the instance's checkout.
     NEXUS_TMPDIR: dirs.tmp,
+    // Always set, so nothing the child inherits can leave a slot switched on.
+    NEXUS_DISABLED_CLIS: checkedDisabledClis(disabledClis).join(','),
   };
 }
 
@@ -432,6 +471,7 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
     agentFiles: UNMEASURED,
     passedEnv: UNMEASURED,
     homeSupplied: UNMEASURED,
+    disabledClis: UNMEASURED,
     pipelineSelfReportedCompleted: flag(r['pipelineSelfReportedCompleted']),
     planStatus: oneOf(r['planStatus'], PLAN_STATUSES) ?? UNMEASURED,
     voteIterations: count(r['voteIterations']),
@@ -504,7 +544,8 @@ export function createProcessRunner(
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const passEnv = config.passEnv ?? DEFAULT_PASS_ENV;
   // Fails here, before any run, when a refused name is listed.
-  childEnv({ data: '', tmp: '', home: '' }, passEnv);
+  const disabledClis = checkedDisabledClis(config.disabledClis);
+  childEnv({ data: '', tmp: '', home: '' }, passEnv, disabledClis);
 
   return async ({ instance, arm, options, signal }) => {
     const { instanceId, repo, baseCommit, problemStatement } = instance;
@@ -517,6 +558,7 @@ export function createProcessRunner(
         isolation: config.isolation,
         passedEnv: passEnv.filter((name) => process.env[name] !== undefined),
         homeSupplied: config.home !== undefined,
+        disabledClis,
         ...extra,
       },
     });
@@ -580,7 +622,7 @@ export function createProcessRunner(
         const { end, output } = await runChild({
           entry: config.childEntry,
           cwd: cloned.directory,
-          env: childEnv(dirs, passEnv),
+          env: childEnv(dirs, passEnv, disabledClis),
           job,
           timeoutMs,
           signal,
