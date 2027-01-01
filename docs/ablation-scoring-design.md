@@ -6,7 +6,7 @@ What it says about the evaluation tool and the dataset was read on web pages on
 2027-01-01 and not tried. Every step of the plan that leans on that tool (what
 it names its directories, whether it can pull by digest, refuse to build, load
 the dataset offline, or limit a test run) is an intention until the tool's code
-has been read.
+has been read at one fixed commit.
 
 ## The gap
 
@@ -35,7 +35,8 @@ From the README of the dataset authors' fork of the SWE-bench evaluation
 
 From the fork's source, as a review agent read it on 2027-01-01. It read stored
 web copies of the main branch through a tool that summarizes pages, not the
-files themselves and not one fixed commit. Each line below is a lead to confirm
+files themselves and not one fixed commit; the copies were dated 2026-10-04.
+Each line below is a lead to confirm
 at a pinned commit, not a fact:
 
 - **Split.** There is a `--split` flag; it defaults to `test` and takes one
@@ -43,31 +44,34 @@ at a pinned commit, not a fact:
   `test` split has 860 rows, which is the sum of the monthly splits, and one id
   from `2026_03` was found in it. So the pilot's tasks are probably scored from
   `test`; their own ids were not looked up.
-- **Scope.** `gold` with no instance ids scores the whole split. Every call
-  must name its instances.
+- **Scope.** `gold` with no instance ids scores the whole split. So the plan
+  names its instances in every call.
 - **Images.** The image pulled is the row's `image_name` as it stands, and that
   name ends in a `latest` tag, which can be moved.
 - **Report.** A summary named `<model>.<run id>.json` is written to the working
   directory, with counts and lists of ids: completed, incomplete, empty patch,
   submitted, resolved, unresolved and error. A report for each task is written
   under `logs/run_evaluation/<run id>/<model>/<instance id>/`.
-- **Names as paths.** `model_name_or_path` becomes part of that path with only
-  the slash replaced.
+- **Names as paths.** `model_name_or_path` is used in that path, with only the
+  slash replaced. The plan passes a name from a fixed list.
 - **A patch that does not apply, and a timeout,** write no report for the task.
-  Both show only in the list of error ids. Telling them apart means reading the
-  task's log files for the lines the tool prints in each case.
-- **Applying a patch** falls back to a looser method when the strict one fails,
-  so a patch can apply somewhere other than where it was written for.
+  Both show only in the list of error ids. The review found the line for a failed apply in the
+  tool's own log for the task, and the line for a timeout in the file of test
+  output, which a patch can write to.
+- **Applying a patch** has a `patch --fuzz=5` fallback.
 - **Tests run as root** in the container.
 - **Network.** No setting for running a test container without network was
   found.
-- **Defaults.** Four workers and a limit of 1800 seconds for a test run.
+- **Defaults.** `--max_workers` 4 and `--timeout` 1800.
 
-Still not known: whether the pilot's three ids are in `test`; whether the image
+Still not known: whether the pilot's three ids are in `test`, whether their rows
+there equal their rows in `2026_03`, and whether `--split 2026_03` works; whether the image
 exists for each, and its size; whether their tests need the network; which
 revision of the fork matches the dataset as it is today; whether the evaluation
 mounts the Docker socket into a container, runs a container privileged, or
-builds an image that is missing.
+builds an image that is missing; how the tool can be made to run an image by
+digest when the row names a tag; whether it can load the dataset and the images
+with the network closed.
 
 ## The plan
 
@@ -102,9 +106,9 @@ first run or a resumed one.
    tool reads it: the three fields and no others; an instance id from the
    batch's task list; a `model_name_or_path` that is exactly the name this
    harness gives one of the batch's arms (`nexus-agents+<arm>`); a size limit.
-   If the evaluation uses that name or the run id as a directory name, both are
-   matched exactly against a fixed list, and the name is mapped to one without
-   the plus sign if the tool needs that. A line that fails is recorded as
+   The review read that name as part of a directory path with only the slash
+   replaced, so the name and the run id are both matched exactly against a
+   fixed list. A line that fails is recorded as
    unscored with the reason; it is not dropped. A run with an empty patch is
    recorded as `empty_patch` here and is not sent to scoring. This protects the
    tools that read the file. The patch itself stays hostile and is contained
@@ -112,9 +116,10 @@ first run or a resumed one.
 3. **Pin the evaluation.** One commit of the fork, installed in a fresh Python
    environment from a lock file with hashes. One revision of the dataset, whose
    rows for the picked tasks are compared with the pick. The image for each task
-   is named in the dataset by a tag that can be moved, so each is pulled once,
-   the digest it resolved to goes into the scoring record, and every later run
-   uses that digest. If a digest changes, the reference-fix run is done again. A
+   appears to be named in the dataset by a tag that can be moved (to confirm), so
+   each is pulled once and the digest it resolved to goes into the scoring
+   record. Every later run is meant to use that digest; how the tool is made to
+   do so is open. If a digest changes, the reference-fix run is done again. A
    digest fixes which image runs, not who built it: the images are built by the
    dataset authors, and the first digest is taken on trust from a tag.
 4. **Fetch first, then close the network.** The images and the dataset are
@@ -130,18 +135,21 @@ first run or a resumed one.
    has been done.
 6. **Score each arm's file** with its own run id, one worker, its instances
    named, and limits on time, memory, processes and disk for each test run. The
-   tool's own time limit is the only one of these it is known to offer; the
-   others have to come from the container engine or the machine.
+   tool's own time limit is the only one of these the review reported. The
+   others have to come from the container engine or the machine; how is open,
+   so today only time would be limited.
 7. **Read the report into a record of our own** rather than trusting its
    summary: per task and arm, one of `resolved`, `unresolved`, `empty_patch`,
    `patch_did_not_apply`, `timeout`, `error`, `unusable_task`, `unscored`,
    `not_run`. `not_run` is a task and arm the batch never finished, so it has no
    line in `outcomes.jsonl`. Whether a patch that did not apply, a limit that
    was hit and another error can be told apart depends on what the report says,
-   which the tool's summary does not say: both are in its list of errors. The
-   reader has to look for the tool's own line in the task's log for each case,
-   and where it finds neither, the record says `error`. The tool's text is not
-   copied into the record. An empty file, a missing task or a report that cannot be
+   which the tool's summary appears not to say (to confirm): it lists a failed
+   apply and a timeout alike under error ids. A line is trusted only when it
+   is in the tool's own log, never in test output, which a patch controls. By
+   what the review read, that settles a failed apply and leaves a timeout with
+   no safe sign, so until one is found a timeout is recorded as `error`. The
+   tool's text is not copied into the record. An empty file, a missing task or a report that cannot be
    parsed is a failure of the scoring step, not zero resolved. Reports and logs
    hold test output that a patch controls: they come out as plain files, as in
    the runbook's step 8, and are read as text.
@@ -170,7 +178,8 @@ is up to six patches (an empty one is not scored) plus three reference runs.
 
 ## Order of work
 
-1. Find out the unknowns above: most by reading the fork's code at one commit,
+1. Confirm the leads and find out the unknowns above: most by reading the fork's
+   code at one commit,
    image existence and size by asking the registry. Write them into this note.
    No run.
 2. Build the rebuild from `outcomes.jsonl` (step 1), the predictions check
