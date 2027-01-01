@@ -11,7 +11,9 @@
  * - `install_config.docker_specs.run_args.cap_add` goes to the container;
  * - a row that names no image gets one the tool names itself, or builds;
  * - `install_config.packages` of `requirements.txt` or `environment.yml` has
- *   the tool fetch that file itself, on the host, before anything runs.
+ *   the tool fetch that file itself, on the host, before anything runs;
+ * - a row with no test command, or no usable Python version, ends the whole
+ *   call while the rows are loaded or prepared, for every task in the file.
  *
  * Passing these checks does not make a row safe: its commands run as root in
  * its container, so a row is trusted as much as its image.
@@ -30,14 +32,20 @@ import { parseRows } from './ablation-tasks.js';
 import type { TaskRow } from './ablation-tasks.js';
 
 /** Why a row is left out. The first that applies is given. */
-export const ROW_REFUSALS = ['no_install_config', 'capability', 'no_image', 'host_fetch'] as const;
+export const ROW_REFUSALS = [
+  'no_install_config',
+  'unreadable_config',
+  'capability',
+  'no_image',
+  'host_fetch',
+] as const;
 export type RowRefusal = (typeof ROW_REFUSALS)[number];
 
 /** The longest image name taken. */
 export const MAX_IMAGE_NAME_CHARS = 512;
-/** The rows of a whole dataset split are tens of megabytes. */
-export const MAX_ROWS_BYTES = 1024 * 1024 * 1024;
-const MAX_SELECTION_BYTES = 16 * 1024 * 1024;
+/** All rows are parsed at once, and take several times their size in memory. */
+export const MAX_ROWS_BYTES = 256 * 1024 * 1024;
+export const MAX_SELECTION_BYTES = 16 * 1024 * 1024;
 
 /** The packages settings for which the tool fetches a file from the repository itself. */
 const HOST_FETCH_PACKAGES = ['requirements.txt', 'environment.yml'];
@@ -54,36 +62,70 @@ export interface ScoringRows {
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** A name with no space, no control or format character, and no leading dash. */
+/**
+ * A container image reference in plain ASCII: an optional registry, lower-case
+ * path parts, an optional tag and an optional digest. A person may paste this
+ * name into a shell, so nothing a shell reads as more than text gets through.
+ * It says nothing about whether the registry or the image can be trusted.
+ */
+const PATH_PART = '[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*';
+const IMAGE_NAME = new RegExp(
+  `^(?:[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/)?${PATH_PART}(?:/${PATH_PART})*` +
+    '(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?$',
+);
+
 function isImageName(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= MAX_IMAGE_NAME_CHARS && IMAGE_NAME.test(value);
+}
+
+/** The tool drops a setting of null at the top of `install_config`, and only there. */
+const setting = (config: Record<string, unknown>, name: string): unknown => config[name] ?? undefined;
+
+/** The two settings without which the tool stops for every row of the file, not only this one. */
+function isReadable(config: Record<string, unknown>): boolean {
+  const test = setting(config, 'test_cmd');
+  const commands: unknown[] = Array.isArray(test) ? test : [test];
+  if (commands.length === 0) return false;
+  if (!commands.every((command) => typeof command === 'string' && command !== '')) return false;
+  const python = setting(config, 'python');
   return (
-    typeof value === 'string' &&
-    value !== '' &&
-    value.length <= MAX_IMAGE_NAME_CHARS &&
-    !value.startsWith('-') &&
-    !/[\s\p{C}\p{Zl}\p{Zp}]/u.test(value)
+    (typeof python === 'string' || typeof python === 'number') && /^[0-9]+(?:\.[0-9]+)*$/.test(String(python))
   );
+}
+
+/** Anything but "absent" or "an empty list" is read as asking: below the top the tool hands null on. */
+function mayAskForCapability(config: Record<string, unknown>): boolean {
+  const specs = setting(config, 'docker_specs');
+  if (specs === undefined) return false;
+  if (!isObject(specs)) return true;
+  const runArgs = specs['run_args'];
+  if (runArgs === undefined) return false;
+  if (!isObject(runArgs)) return true;
+  const caps = runArgs['cap_add'];
+  return caps !== undefined && !(Array.isArray(caps) && caps.length === 0);
 }
 
 function refusalOf(row: TaskRow): RowRefusal | undefined {
   const config = row['install_config'];
   if (!isObject(config)) return 'no_install_config';
-  // Anything but "absent" or "an empty list" is read as asking: the tool hands the value on as it is.
-  const specs = config['docker_specs'];
-  if (specs !== undefined) {
-    if (!isObject(specs)) return 'capability';
-    const runArgs = specs['run_args'];
-    if (runArgs !== undefined) {
-      if (!isObject(runArgs)) return 'capability';
-      const caps = runArgs['cap_add'];
-      if (caps !== undefined && !(Array.isArray(caps) && caps.length === 0)) return 'capability';
-    }
-  }
+  if (!isReadable(config)) return 'unreadable_config';
+  if (mayAskForCapability(config)) return 'capability';
   if (!isImageName(row['image_name'])) return 'no_image';
-  const packages = config['packages'];
+  const packages = setting(config, 'packages');
   if (typeof packages === 'string' && HOST_FETCH_PACKAGES.includes(packages)) return 'host_fetch';
   return undefined;
 }
+
+/**
+ * One row as a line of ASCII. The tool splits the file with a function that
+ * also breaks lines at characters JSON leaves as they are (U+0085, U+2028,
+ * U+2029), and one of them in a patch would make the whole file unreadable.
+ */
+const asciiLine = (row: TaskRow): string =>
+  `${JSON.stringify(row).replace(
+    /[\u007f-\uffff]/g,
+    (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  )}\n`;
 
 /**
  * The rows file for the picked tasks.
@@ -105,8 +147,7 @@ export function scoringRows(
   }
   let text: string;
   try {
-    // The byte-order mark is kept: the parser drops it, and the fingerprint above covered it.
-    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(rowsBytes);
+    text = new TextDecoder('utf-8', { fatal: true }).decode(rowsBytes);
   } catch {
     throw new Error('the rows are not UTF-8 text');
   }
@@ -132,7 +173,7 @@ export function scoringRows(
     }
     accepted.push(id);
     images.push({ id, imageName: row['image_name'] as string });
-    rows += `${JSON.stringify(row)}\n`;
+    rows += asciiLine(row);
   }
   return { rows, accepted, refused, images };
 }
@@ -148,12 +189,14 @@ Usage:
   --help
 
 Writes rows.jsonl (the picked rows, whole) and rows-record.json.
-A row is left out, with a reason, when it has no install settings, asks for a Linux capability,
-names no image, or would have the evaluation tool fetch a file itself. A row that is kept is not
+A row is left out, with a reason, when it has no install settings, has no usable test command or
+Python version, asks for a Linux capability (or has container settings that are not in form), names
+no image in plain form, or would have the evaluation tool fetch a file itself. A row that is kept is not
 thereby safe: its commands run as root in its container.
 Exit 0: every picked row was kept.
 Exit 3: written, with at least one picked row left out.
-Exit 2: refused or failed. A failure while writing leaves --out incomplete, and says so.
+Exit 2: refused or failed, or every picked row was left out, and then nothing is written. A failure while writing leaves --out incomplete, and says so.
+An image name that is taken is well-formed, not trusted.
 The output goes to the scoring machine only, never to the machine the runs happen on.
 It calls no model and no network, and has been run on made-up rows only.
 `;

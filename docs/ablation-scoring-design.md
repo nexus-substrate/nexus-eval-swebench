@@ -179,7 +179,8 @@ first run or a resumed one.
    from a tag. The rows file is made by
    `nexus-eval-ablation-score-rows`, run on made-up rows only: it ties the rows
    to the pick by the fingerprint of the rows file the pick recorded, and makes
-   the refusals above, with a row that has no `install_config` refused too. The
+   the refusals above, with a row that has no `install_config`, or no usable test command or
+   Python version in it, refused too. The
    digest rewrite, and the comparison after it, are not built.
 4. **Fetch first, then close the network.** The images are fetched before any
    patch is on the scoring machine; then its outbound traffic is refused (not

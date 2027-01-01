@@ -82,14 +82,27 @@ leaves out, with a reason:
   names itself from the namespace, or build one if the namespace is empty;
 - a row for which the tool would fetch a requirements or environment
   file itself, since that fetch happens on the host and, with the network
-  closed, ends the whole call.
+  closed, ends the whole call;
+- a row with no usable test command or Python version, since the tool then
+  stops for every row of the file, not only this one.
+
+A row whose container settings are not in form counts as asking for a
+capability, and one whose image name is not a plain ASCII image reference
+counts as naming none. These are the cases found by reading the tool's source;
+a row of some other odd shape may still stop the call.
 
 Exit 0 means every picked row was kept; exit 3 means some were left out, and a
-task left out here cannot be scored in any arm. The image names in
-`rows-record.json` are text from the dataset: read them before pulling anything
-by them in S4.
+task left out here cannot be scored in any arm. When every row is left out it
+writes nothing and exits 2.
+
+The image names in `rows-record.json` are text written by strangers. A name
+that passed the check is well-formed, not trusted: read each one before S4,
+pull only from the registry and namespace you expect, and put the name in
+single quotes.
 
 `rows.jsonl` holds the fix and the tests. It goes to the scoring machine only.
+Keep it and the full rows file out of reach of any agent session on the laptop,
+and delete `rows.jsonl` there when scoring is over.
 
 Passing these does not make a row safe. Its commands run as root in the
 container, so a row is trusted as much as its image.
