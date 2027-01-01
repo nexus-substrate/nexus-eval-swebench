@@ -1,0 +1,354 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { PILOT_LIMIT, type RunOne, runBatch } from './ablation-batch.js';
+import { buildErroredOutcome } from './ablation-record.js';
+import type { ArmId } from './arms.js';
+import type { SweBenchInstance } from './types.js';
+
+function instance(id: string): SweBenchInstance {
+  return {
+    instanceId: id,
+    repo: 'a/b',
+    baseCommit: 'a'.repeat(40),
+    problemStatement: 'p',
+    patch: '',
+    testPatch: '',
+  };
+}
+
+/** A stand-in run: an outcome with a patch that names the run. */
+const fakeRun = (): ReturnType<typeof vi.fn<RunOne>> =>
+  vi.fn<RunOne>(({ instance: i, arm }) => {
+    const base = buildErroredOutcome({
+      instanceId: i.instanceId,
+      arm: { id: arm, stubbed: [] },
+      durationMs: 1,
+    });
+    return Promise.resolve({
+      prediction: { ...base.prediction, model_patch: `patch ${arm} ${i.instanceId}\n` },
+      record: { ...base.record, pipelineThrew: false, errorStage: 'none', patchStatus: 'changes' },
+    });
+  });
+
+const lines = (file: string): unknown[] =>
+  readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as unknown);
+
+describe('runBatch', () => {
+  let outDir: string;
+  const A = instance('a__a-1');
+  const B = instance('b__b-2');
+  const ARMS: ArmId[] = ['full', 'minus-qa'];
+
+  beforeEach(() => {
+    outDir = join(mkdtempSync(join(tmpdir(), 'ablation-batch-')), 'out');
+  });
+
+  afterEach(() => {
+    rmSync(join(outDir, '..'), { recursive: true, force: true });
+  });
+
+  it('runs every instance on every arm, arm by arm, and writes the files', async () => {
+    const runOne = fakeRun();
+    const summary = await runBatch({ instances: [A, B], arms: ARMS, runOne, outDir });
+    expect(summary).toEqual({ ran: 4, skipped: 0, cancelled: false });
+    expect(runOne.mock.calls.map(([call]) => `${call.arm}:${call.instance.instanceId}`)).toEqual([
+      'full:a__a-1',
+      'full:b__b-2',
+      'minus-qa:a__a-1',
+      'minus-qa:b__b-2',
+    ]);
+    expect(lines(join(outDir, 'predictions-full.jsonl'))).toEqual([
+      { instance_id: 'a__a-1', model_name_or_path: 'nexus-agents+full', model_patch: 'patch full a__a-1\n' },
+      { instance_id: 'b__b-2', model_name_or_path: 'nexus-agents+full', model_patch: 'patch full b__b-2\n' },
+    ]);
+    expect(lines(join(outDir, 'predictions-minus-qa.jsonl'))).toHaveLength(2);
+    expect(lines(join(outDir, 'records.jsonl'))).toHaveLength(4);
+    expect(lines(join(outDir, 'outcomes.jsonl'))).toHaveLength(4);
+    expect(existsSync(join(outDir, 'lock'))).toBe(false);
+    expect(JSON.parse(readFileSync(join(outDir, 'manifest.json'), 'utf8'))).toEqual({
+      instances: ['a__a-1', 'b__b-2'],
+      arms: ARMS,
+      approvedBy: null,
+    });
+  });
+
+  it('skips the runs a directory already holds when it is started again', async () => {
+    const first = fakeRun();
+    first.mockImplementationOnce(first.getMockImplementation() as RunOne);
+    first.mockImplementationOnce(() => Promise.reject(new Error('harness fault')));
+    await expect(runBatch({ instances: [A, B], arms: ARMS, runOne: first, outDir })).rejects.toThrow(
+      'harness fault',
+    );
+    expect(lines(join(outDir, 'records.jsonl'))).toHaveLength(1);
+
+    const second = fakeRun();
+    const summary = await runBatch({ instances: [A, B], arms: ARMS, runOne: second, outDir });
+    expect(summary).toEqual({ ran: 3, skipped: 1, cancelled: false });
+    expect(second.mock.calls.map(([call]) => `${call.arm}:${call.instance.instanceId}`)).not.toContain(
+      'full:a__a-1',
+    );
+    expect(lines(join(outDir, 'records.jsonl'))).toHaveLength(4);
+    expect(lines(join(outDir, 'predictions-full.jsonl'))).toHaveLength(2);
+  });
+
+  it('refuses to reuse a directory for a different batch', async () => {
+    await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+    await expect(runBatch({ instances: [B], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
+      /different batch/,
+    );
+  });
+
+  it('takes the same instances and arms in another order as the same batch', async () => {
+    await runBatch({ instances: [A, B], arms: ARMS, runOne: fakeRun(), outDir });
+    const again = fakeRun();
+    const summary = await runBatch({ instances: [B, A], arms: ['minus-qa', 'full'], runOne: again, outDir });
+    expect(summary).toEqual({ ran: 0, skipped: 4, cancelled: false });
+    expect(again).not.toHaveBeenCalled();
+  });
+
+  it('drops a last line cut short by a crash and runs that run again, once', async () => {
+    await runBatch({ instances: [A, B], arms: ['full'], runOne: fakeRun(), outDir });
+    const file = join(outDir, 'outcomes.jsonl');
+    const whole = readFileSync(file, 'utf8');
+    const first = whole.slice(0, whole.indexOf('\n') + 1);
+    writeFileSync(file, `${first}{"prediction":{"instance_id":"b__b-2","model_pa`);
+    const again = fakeRun();
+    const summary = await runBatch({ instances: [A, B], arms: ['full'], runOne: again, outDir });
+    expect(summary).toEqual({ ran: 1, skipped: 1, cancelled: false });
+    expect(again.mock.calls.map(([call]) => call.instance.instanceId)).toEqual(['b__b-2']);
+    expect(lines(file)).toHaveLength(2);
+    expect(
+      lines(join(outDir, 'predictions-full.jsonl')).map((p) => (p as { instance_id: string }).instance_id),
+    ).toEqual(['a__a-1', 'b__b-2']);
+  });
+
+  it.each([
+    ['is not JSON', 'not json\n', /line 1 is not JSON/],
+    ['is not an outcome', '{"hello":1}\n', /line 1 is not an outcome/],
+    [
+      'is not a run of this batch',
+      '{"prediction":{"instance_id":"zzz","model_patch":""},"record":{"instanceId":"zzz","arm":"full"}}\n',
+      /line 1 is not a run of this batch/,
+    ],
+    [
+      'names one instance in the prediction and another in the record',
+      '{"prediction":{"instance_id":"b__b-2","model_patch":""},"record":{"instanceId":"a__a-1","arm":"full"}}\n',
+      /line 1 is not an outcome/,
+    ],
+  ])('refuses an outcomes file with a line that %s', async (_name, text, message) => {
+    await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+    writeFileSync(join(outDir, 'outcomes.jsonl'), text);
+    const again = fakeRun();
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne: again, outDir })).rejects.toThrow(
+      message,
+    );
+    expect(again).not.toHaveBeenCalled();
+    expect(existsSync(join(outDir, 'lock'))).toBe(false);
+  });
+
+  it('refuses an outcomes file that holds one run twice', async () => {
+    await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+    const file = join(outDir, 'outcomes.jsonl');
+    writeFileSync(file, readFileSync(file, 'utf8').repeat(2));
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
+      /line 2 repeats a run/,
+    );
+  });
+
+  it('refuses a directory another batch is using', async () => {
+    let release: () => void = () => undefined;
+    const slow = vi.fn<RunOne>(
+      (input) =>
+        new Promise((resolve) => {
+          release = (): void => resolve((fakeRun().getMockImplementation() as RunOne)(input));
+        }),
+    );
+    const first = runBatch({ instances: [A], arms: ['full'], runOne: slow, outDir });
+    await vi.waitFor(() => expect(slow).toHaveBeenCalled());
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
+      /another batch is using/,
+    );
+    release();
+    await expect(first).resolves.toEqual({ ran: 1, skipped: 0, cancelled: false });
+    expect(lines(join(outDir, 'outcomes.jsonl'))).toHaveLength(1);
+  });
+
+  it('writes the derived files even when a run faults, and keeps what finished', async () => {
+    const runOne = fakeRun();
+    runOne.mockImplementationOnce(runOne.getMockImplementation() as RunOne);
+    runOne.mockImplementationOnce(() => Promise.reject(new Error('harness fault')));
+    await expect(runBatch({ instances: [A, B], arms: ['full'], runOne, outDir })).rejects.toThrow(
+      'harness fault',
+    );
+    expect(lines(join(outDir, 'predictions-full.jsonl'))).toHaveLength(1);
+    expect(lines(join(outDir, 'records.jsonl'))).toHaveLength(1);
+    expect(existsSync(join(outDir, 'lock'))).toBe(false);
+  });
+
+  it('treats a run stopped by the cancel signal as a cancelled batch, not a fault', async () => {
+    const controller = new AbortController();
+    const runOne = vi.fn<RunOne>(() => {
+      controller.abort();
+      return Promise.reject(new Error('the run was cancelled'));
+    });
+    const summary = await runBatch({
+      instances: [A, B],
+      arms: ['full'],
+      runOne,
+      outDir,
+      signal: controller.signal,
+    });
+    expect(summary).toEqual({ ran: 0, skipped: 0, cancelled: true });
+    expect(runOne).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses an outcome for another instance or arm and writes nothing for it', async () => {
+    const runOne = vi.fn<RunOne>(({ arm }) =>
+      Promise.resolve(
+        buildErroredOutcome({ instanceId: 'other', arm: { id: arm, stubbed: [] }, durationMs: 1 }),
+      ),
+    );
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne, outDir })).rejects.toThrow(
+      /another instance/,
+    );
+    expect(existsSync(join(outDir, 'outcomes.jsonl'))).toBe(false);
+    expect(lines(join(outDir, 'predictions-full.jsonl'))).toEqual([]);
+  });
+
+  it('refuses an outcome whose prediction names another instance, before it reaches the file', async () => {
+    const good = fakeRun().getMockImplementation() as RunOne;
+    const runOne = vi.fn<RunOne>(async (input) => {
+      const outcome = await good(input);
+      return { ...outcome, prediction: { ...outcome.prediction, instance_id: 'someone-else' } };
+    });
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne, outDir })).rejects.toThrow(
+      /another instance/,
+    );
+    expect(existsSync(join(outDir, 'outcomes.jsonl'))).toBe(false);
+    await expect(
+      runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir }),
+    ).resolves.toMatchObject({
+      ran: 1,
+    });
+  });
+
+  it('refuses an outcome for another arm', async () => {
+    const runOne = vi.fn<RunOne>(({ instance: i }) =>
+      Promise.resolve(
+        buildErroredOutcome({
+          instanceId: i.instanceId,
+          arm: { id: 'minus-vote', stubbed: [] },
+          durationMs: 1,
+        }),
+      ),
+    );
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne, outDir })).rejects.toThrow(
+      /another instance or arm/,
+    );
+  });
+
+  it('refuses the same instances on different arms as a different batch', async () => {
+    await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+    await expect(runBatch({ instances: [A], arms: ['minus-qa'], runOne: fakeRun(), outDir })).rejects.toThrow(
+      /different batch/,
+    );
+  });
+
+  it('names the manifest when it cannot be read', async () => {
+    await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+    writeFileSync(join(outDir, 'manifest.json'), '');
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
+      /manifest\.json in the output directory cannot be read/,
+    );
+  });
+
+  it('checks instance ids itself, before making anything', async () => {
+    const runOne = vi.fn<RunOne>();
+    await expect(runBatch({ instances: [instance('../x')], arms: ['full'], runOne, outDir })).rejects.toThrow(
+      /instance id/,
+    );
+    expect(runOne).not.toHaveBeenCalled();
+    expect(existsSync(outDir)).toBe(false);
+  });
+
+  it('stops between runs when cancelled and says so', async () => {
+    const controller = new AbortController();
+    const runOne = fakeRun();
+    runOne.mockImplementationOnce((input) => {
+      controller.abort();
+      return (fakeRun().getMockImplementation() as RunOne)(input);
+    });
+    const summary = await runBatch({
+      instances: [A, B],
+      arms: ['full'],
+      runOne,
+      outDir,
+      signal: controller.signal,
+    });
+    expect(summary).toEqual({ ran: 1, skipped: 0, cancelled: true });
+    expect(runOne.mock.calls[0]?.[0].signal).toBe(controller.signal);
+  });
+
+  describe('size limit', () => {
+    const many = Array.from({ length: PILOT_LIMIT.instances + 1 }, (_, n) => instance(`x__x-${String(n)}`));
+
+    it('runs a pilot-sized batch with no approval', async () => {
+      const summary = await runBatch({
+        instances: many.slice(0, PILOT_LIMIT.instances),
+        arms: ARMS,
+        runOne: fakeRun(),
+        outDir,
+      });
+      expect(summary.ran).toBe(6);
+    });
+
+    it.each([
+      ['more instances', { instances: many, arms: ARMS }],
+      ['more arms', { instances: [A], arms: ['full', 'minus-qa', 'minus-vote'] as ArmId[] }],
+    ])('refuses %s than the pilot without a named approval, before running anything', async (_name, over) => {
+      const runOne = fakeRun();
+      await expect(runBatch({ ...over, runOne, outDir })).rejects.toThrow(/needs approvedBy/);
+      await expect(runBatch({ ...over, runOne, outDir, approvedBy: '  ' })).rejects.toThrow(
+        /needs approvedBy/,
+      );
+      expect(runOne).not.toHaveBeenCalled();
+      expect(existsSync(outDir)).toBe(false);
+    });
+
+    it('runs a larger batch with a named approval and records the name', async () => {
+      await runBatch({ instances: many, arms: ['full'], runOne: fakeRun(), outDir, approvedBy: ' William ' });
+      const manifest = JSON.parse(readFileSync(join(outDir, 'manifest.json'), 'utf8')) as {
+        approvedBy: string;
+      };
+      expect(manifest.approvedBy).toBe('William');
+    });
+  });
+
+  it.each([
+    ['no instances', { instances: [], arms: ARMS }, /needs instances and arms/],
+    ['no arms', { instances: [A], arms: [] }, /needs instances and arms/],
+    ['an arm twice', { instances: [A], arms: ['full', 'full'] as ArmId[] }, /named once/],
+    ['an unknown arm', { instances: [A], arms: ['minus-security'] as unknown as ArmId[] }, /must be known/],
+    ['an instance twice', { instances: [A, A], arms: ARMS }, /listed twice/],
+    ['a malformed instance id', { instances: [instance('../x')], arms: ARMS }, /instance id/],
+    [
+      'an approval that is not one short line',
+      { instances: [A], arms: ARMS, approvedBy: 'a\nb' },
+      /one short line/,
+    ],
+    [
+      'an approval that is too long',
+      { instances: [A], arms: ARMS, approvedBy: 'a'.repeat(201) },
+      /one short line/,
+    ],
+  ])('refuses a batch with %s', async (_name, over, message) => {
+    await expect(runBatch({ ...over, runOne: fakeRun(), outDir })).rejects.toThrow(message);
+  });
+});
