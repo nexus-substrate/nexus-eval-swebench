@@ -70,6 +70,8 @@ describe('runBatch', () => {
     ]);
     expect(lines(join(outDir, 'predictions-minus-qa.jsonl'))).toHaveLength(2);
     expect(lines(join(outDir, 'records.jsonl'))).toHaveLength(4);
+    expect(lines(join(outDir, 'outcomes.jsonl'))).toHaveLength(4);
+    expect(existsSync(join(outDir, 'lock'))).toBe(false);
     expect(JSON.parse(readFileSync(join(outDir, 'manifest.json'), 'utf8'))).toEqual({
       instances: ['a__a-1', 'b__b-2'],
       arms: ARMS,
@@ -103,12 +105,108 @@ describe('runBatch', () => {
     );
   });
 
-  it('refuses a records file it cannot read as records', async () => {
+  it('takes the same instances and arms in another order as the same batch', async () => {
+    await runBatch({ instances: [A, B], arms: ARMS, runOne: fakeRun(), outDir });
+    const again = fakeRun();
+    const summary = await runBatch({ instances: [B, A], arms: ['minus-qa', 'full'], runOne: again, outDir });
+    expect(summary).toEqual({ ran: 0, skipped: 4, cancelled: false });
+    expect(again).not.toHaveBeenCalled();
+  });
+
+  it('drops a last line cut short by a crash and runs that run again, once', async () => {
+    await runBatch({ instances: [A, B], arms: ['full'], runOne: fakeRun(), outDir });
+    const file = join(outDir, 'outcomes.jsonl');
+    const whole = readFileSync(file, 'utf8');
+    const first = whole.slice(0, whole.indexOf('\n') + 1);
+    writeFileSync(file, `${first}{"prediction":{"instance_id":"b__b-2","model_pa`);
+    const again = fakeRun();
+    const summary = await runBatch({ instances: [A, B], arms: ['full'], runOne: again, outDir });
+    expect(summary).toEqual({ ran: 1, skipped: 1, cancelled: false });
+    expect(again.mock.calls.map(([call]) => call.instance.instanceId)).toEqual(['b__b-2']);
+    expect(lines(file)).toHaveLength(2);
+    expect(
+      lines(join(outDir, 'predictions-full.jsonl')).map((p) => (p as { instance_id: string }).instance_id),
+    ).toEqual(['a__a-1', 'b__b-2']);
+  });
+
+  it.each([
+    ['is not JSON', 'not json\n', /line 1 is not JSON/],
+    ['is not an outcome', '{"hello":1}\n', /line 1 is not an outcome/],
+    [
+      'is not a run of this batch',
+      '{"prediction":{"instance_id":"zzz","model_patch":""},"record":{"instanceId":"zzz","arm":"full"}}\n',
+      /line 1 is not a run of this batch/,
+    ],
+    [
+      'names one instance in the prediction and another in the record',
+      '{"prediction":{"instance_id":"b__b-2","model_patch":""},"record":{"instanceId":"a__a-1","arm":"full"}}\n',
+      /line 1 is not an outcome/,
+    ],
+  ])('refuses an outcomes file with a line that %s', async (_name, text, message) => {
     await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
-    writeFileSync(join(outDir, 'records.jsonl'), '{"hello":1}\n');
-    await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
-      /not a record/,
+    writeFileSync(join(outDir, 'outcomes.jsonl'), text);
+    const again = fakeRun();
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne: again, outDir })).rejects.toThrow(
+      message,
     );
+    expect(again).not.toHaveBeenCalled();
+    expect(existsSync(join(outDir, 'lock'))).toBe(false);
+  });
+
+  it('refuses an outcomes file that holds one run twice', async () => {
+    await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+    const file = join(outDir, 'outcomes.jsonl');
+    writeFileSync(file, readFileSync(file, 'utf8').repeat(2));
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
+      /line 2 repeats a run/,
+    );
+  });
+
+  it('refuses a directory another batch is using', async () => {
+    let release: () => void = () => undefined;
+    const slow = vi.fn<RunOne>(
+      (input) =>
+        new Promise((resolve) => {
+          release = (): void => resolve((fakeRun().getMockImplementation() as RunOne)(input));
+        }),
+    );
+    const first = runBatch({ instances: [A], arms: ['full'], runOne: slow, outDir });
+    await vi.waitFor(() => expect(slow).toHaveBeenCalled());
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
+      /another batch is using/,
+    );
+    release();
+    await expect(first).resolves.toEqual({ ran: 1, skipped: 0, cancelled: false });
+    expect(lines(join(outDir, 'outcomes.jsonl'))).toHaveLength(1);
+  });
+
+  it('writes the derived files even when a run faults, and keeps what finished', async () => {
+    const runOne = fakeRun();
+    runOne.mockImplementationOnce(runOne.getMockImplementation() as RunOne);
+    runOne.mockImplementationOnce(() => Promise.reject(new Error('harness fault')));
+    await expect(runBatch({ instances: [A, B], arms: ['full'], runOne, outDir })).rejects.toThrow(
+      'harness fault',
+    );
+    expect(lines(join(outDir, 'predictions-full.jsonl'))).toHaveLength(1);
+    expect(lines(join(outDir, 'records.jsonl'))).toHaveLength(1);
+    expect(existsSync(join(outDir, 'lock'))).toBe(false);
+  });
+
+  it('treats a run stopped by the cancel signal as a cancelled batch, not a fault', async () => {
+    const controller = new AbortController();
+    const runOne = vi.fn<RunOne>(() => {
+      controller.abort();
+      return Promise.reject(new Error('the run was cancelled'));
+    });
+    const summary = await runBatch({
+      instances: [A, B],
+      arms: ['full'],
+      runOne,
+      outDir,
+      signal: controller.signal,
+    });
+    expect(summary).toEqual({ ran: 0, skipped: 0, cancelled: true });
+    expect(runOne).toHaveBeenCalledTimes(1);
   });
 
   it('refuses an outcome for another instance or arm and writes nothing for it', async () => {
@@ -120,8 +218,8 @@ describe('runBatch', () => {
     await expect(runBatch({ instances: [A], arms: ['full'], runOne, outDir })).rejects.toThrow(
       /another instance/,
     );
-    expect(existsSync(join(outDir, 'records.jsonl'))).toBe(false);
-    expect(existsSync(join(outDir, 'predictions-full.jsonl'))).toBe(false);
+    expect(existsSync(join(outDir, 'outcomes.jsonl'))).toBe(false);
+    expect(lines(join(outDir, 'predictions-full.jsonl'))).toEqual([]);
   });
 
   it('stops between runs when cancelled and says so', async () => {
@@ -183,6 +281,17 @@ describe('runBatch', () => {
     ['an arm twice', { instances: [A], arms: ['full', 'full'] as ArmId[] }, /named once/],
     ['an unknown arm', { instances: [A], arms: ['minus-security'] as unknown as ArmId[] }, /must be known/],
     ['an instance twice', { instances: [A, A], arms: ARMS }, /listed twice/],
+    ['a malformed instance id', { instances: [instance('../x')], arms: ARMS }, /instance id/],
+    [
+      'an approval that is not one short line',
+      { instances: [A], arms: ARMS, approvedBy: 'a\nb' },
+      /one short line/,
+    ],
+    [
+      'an approval that is too long',
+      { instances: [A], arms: ARMS, approvedBy: 'a'.repeat(201) },
+      /one short line/,
+    ],
   ])('refuses a batch with %s', async (_name, over, message) => {
     await expect(runBatch({ ...over, runOne: fakeRun(), outDir })).rejects.toThrow(message);
   });
