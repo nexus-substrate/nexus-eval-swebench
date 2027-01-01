@@ -1,12 +1,21 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { AgentExecutorConfig, DevPipelineStages } from 'nexus-agents';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createCheckout } from './ablation-checkout.js';
+import { createCheckout, gitEnv } from './ablation-checkout.js';
 
 const STAGES = { marker: 'stages' } as unknown as DevPipelineStages;
 
@@ -16,6 +25,16 @@ function git(cwd: string, ...args: string[]): string {
     encoding: 'utf8',
     env: { PATH: process.env['PATH'] ?? '', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
   }).trim();
+}
+
+/** A killed process with no parent to collect it stays listed as a zombie; that is not running. */
+function isRunning(pid: number): boolean {
+  try {
+    const state = /^State:\s+(\S)/m.exec(readFileSync(`/proc/${String(pid)}/status`, 'utf8'))?.[1];
+    return state !== 'Z' && state !== 'X';
+  } catch {
+    return false;
+  }
 }
 
 describe('createCheckout', () => {
@@ -46,7 +65,12 @@ describe('createCheckout', () => {
 
   function checkout(over: { buildStages?: (config: AgentExecutorConfig) => DevPipelineStages } = {}) {
     const buildStages = vi.fn(over.buildStages ?? ((): DevPipelineStages => STAGES));
-    const prepare = createCheckout({ workRoot, cloneSource: () => origin, buildStages });
+    const prepare = createCheckout({
+      workRoot,
+      cloneSource: () => origin,
+      allowLocalSource: true,
+      buildStages,
+    });
     return { prepare, buildStages };
   }
 
@@ -59,7 +83,7 @@ describe('createCheckout', () => {
     expect(git(directory, 'rev-parse', 'HEAD')).toBe(first);
     expect(readFileSync(join(directory, 'file.txt'), 'utf8')).toBe('first');
     expect(git(directory, 'status', '--porcelain')).toBe('');
-    expect(second).not.toBe(first);
+    expect(git(origin, 'rev-parse', 'HEAD')).toBe(second);
   });
 
   it('gives each call its own directory', async () => {
@@ -85,6 +109,7 @@ describe('createCheckout', () => {
     const prepare = createCheckout({
       workRoot,
       cloneSource: () => origin,
+      allowLocalSource: true,
       buildStages,
       stageSettings: settings,
     });
@@ -127,5 +152,106 @@ describe('createCheckout', () => {
       message,
     );
     expect(existsSync(workRoot)).toBe(false);
+  });
+
+  it('refuses a local source unless it is allowed by name', async () => {
+    const buildStages = vi.fn((): DevPipelineStages => STAGES);
+    const prepare = createCheckout({ workRoot, cloneSource: () => origin, buildStages });
+    await expect(prepare({ instanceId: 'a__b-1', repo: 'a/b', baseCommit: first })).rejects.toThrow(
+      /clone failed/,
+    );
+    expect(buildStages).not.toHaveBeenCalled();
+    expect(readdirSync(workRoot)).toEqual([]);
+  });
+
+  it('refuses a work root inside a repository', async () => {
+    const inside = join(origin, 'work');
+    const prepare = createCheckout({
+      workRoot: inside,
+      cloneSource: () => origin,
+      allowLocalSource: true,
+      buildStages: () => STAGES,
+    });
+    await expect(prepare({ instanceId: 'a__b-1', repo: 'a/b', baseCommit: first })).rejects.toThrow(
+      /inside a git repository/,
+    );
+    expect(readdirSync(inside)).toEqual([]);
+  });
+
+  it('stops git and its children when a command runs past the limit', async () => {
+    const bin = join(root, 'bin');
+    const pidFile = join(root, 'child.pid');
+    mkdirSync(bin);
+    // A stand-in git: the probe fails at once, everything else hangs with a child process.
+    const script = [
+      '#!/bin/sh',
+      'if [ "$1" = rev-parse ]; then exit 1; fi',
+      'sleep 30 &',
+      `echo $! > "${pidFile}"`,
+      'wait',
+    ];
+    writeFileSync(join(bin, 'git'), `${script.join('\n')}\n`);
+    chmodSync(join(bin, 'git'), 0o755);
+    const savedPath = process.env['PATH'];
+    process.env['PATH'] = `${bin}:${savedPath ?? ''}`;
+    try {
+      const prepare = createCheckout({
+        workRoot,
+        cloneSource: () => origin,
+        allowLocalSource: true,
+        buildStages: () => STAGES,
+        gitTimeoutMs: 300,
+      });
+      await expect(prepare({ instanceId: 'a__b-1', repo: 'a/b', baseCommit: first })).rejects.toThrow(
+        /clone timed out/,
+      );
+    } finally {
+      process.env['PATH'] = savedPath;
+    }
+    const childPid = Number(readFileSync(pidFile, 'utf8').trim());
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(childPid).toBeGreaterThan(0);
+    expect(isRunning(childPid)).toBe(false);
+    expect(readdirSync(workRoot)).toEqual([]);
+  });
+});
+
+describe('gitEnv', () => {
+  const saved = { ...process.env };
+
+  afterEach(() => {
+    process.env = { ...saved };
+  });
+
+  it('passes on no token, no user configuration and no home directory', () => {
+    process.env['GH_TOKEN'] = 'token';
+    process.env['GIT_CONFIG_GLOBAL'] = '/hostile/config';
+    process.env['GIT_SSH_COMMAND'] = 'evil';
+    process.env['HOME'] = '/home/someone';
+    const env = gitEnv();
+    expect(env['GH_TOKEN']).toBeUndefined();
+    expect(env['GIT_SSH_COMMAND']).toBeUndefined();
+    expect(env['GIT_CONFIG_GLOBAL']).toBe('/dev/null');
+    expect(env['GIT_CONFIG_NOSYSTEM']).toBe('1');
+    expect(env['HOME']).toBe('/nonexistent');
+    expect(env['GIT_TERMINAL_PROMPT']).toBe('0');
+  });
+
+  it('allows https only, and a local source only when asked', () => {
+    expect(gitEnv()['GIT_ALLOW_PROTOCOL']).toBe('https');
+    expect(gitEnv({ allowLocalSource: true })['GIT_ALLOW_PROTOCOL']).toBe('https:file');
+  });
+
+  it('keeps the proxy and certificate settings a clone needs', () => {
+    process.env['HTTPS_PROXY'] = 'http://proxy.example:8080';
+    process.env['SSL_CERT_FILE'] = '/etc/ca.pem';
+    const env = gitEnv();
+    expect(env['HTTPS_PROXY']).toBe('http://proxy.example:8080');
+    expect(env['SSL_CERT_FILE']).toBe('/etc/ca.pem');
+  });
+
+  it('sets the ceiling it is given', () => {
+    expect(gitEnv({ ceiling: '/work' })['GIT_CEILING_DIRECTORIES']).toBe('/work');
+    expect('GIT_CEILING_DIRECTORIES' in gitEnv()).toBe(false);
   });
 });
