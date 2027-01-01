@@ -13,7 +13,7 @@
  * @module ablation-score-prep
  */
 
-import { join, sep } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 
 import { parseInstances } from './ablation-cli.js';
 import { jsonLine } from './ablation-record.js';
@@ -32,12 +32,14 @@ Usage:
   --results <dir>      The batch's output directory, as brought out. Only outcomes.jsonl is read.
   --out <new dir>      Where to write. It must not exist, and must be apart from --results.
   --expect-outcomes-sha256 <hex>
-                       The fingerprint the batch printed. A file with another is not read.
+                       The fingerprint the batch printed. A file with another is not used.
   --no-fingerprint     Go on without comparing a fingerprint. The summary says so.
   --help               Print this and exit.
 
 Writes predictions-<arm>.jsonl, records.jsonl, runs.jsonl and summary.json.
-Exit 0: every line was used. Exit 3: written, but a line was a fault or a run is unscored.
+Exit 0: every line was used and at least one run has a line.
+Exit 3: written, but a line was a fault, a run is unscored, or no run has a line.
+Exit 2: refused or failed. A failure while writing leaves --out incomplete, and says so.
 It scores nothing and calls no model.
 `;
 
@@ -45,13 +47,16 @@ It scores nothing and calls no model.
 const MAX_INSTANCES_BYTES = 64 * 1024 * 1024;
 
 export interface ScorePrepDeps {
-  /** The bytes of a plain file, at most `maxBytes` of them. Rejects for a link, a pipe or a directory. */
+  /**
+   * The bytes of a plain file. Rejects when the file holds more than `maxBytes`, and when the
+   * name itself is a link, a pipe or a directory. Links in the directories above it are followed.
+   */
   readonly readPlain: (path: string, maxBytes: number) => Promise<Uint8Array>;
   /** Makes one directory that must not exist yet. */
   readonly makeNewDir: (path: string) => Promise<void>;
   /** Writes a file that must not exist yet. */
   readonly writeNew: (path: string, text: string) => Promise<void>;
-  /** The path with links resolved, as far as it exists. */
+  /** The path of something that exists, with every link resolved as the system resolves it. */
   readonly realPath: (path: string) => string;
   readonly write: (text: string) => void;
 }
@@ -108,10 +113,19 @@ function parseArgs(args: readonly string[]): Plan {
   return { instances, arms, results, out, expectSha256 };
 }
 
-/** Neither directory may be the other or hold it: the results are never written into. */
+/**
+ * Neither directory may be the other or hold it: the results are never written into.
+ *
+ * Links are resolved by the system, not by tidying the text of a path first:
+ * `link/../x` is wherever the link leads, then up, and tidying would lose that.
+ * So the results and the parent of the output must exist, and the output is
+ * named by its last part under its real parent.
+ */
 function assertApart(results: string, out: string, realPath: (path: string) => string): void {
+  const name = basename(out);
+  if (name === '' || name === '.' || name === '..') throw new Error('--out must name a new directory');
   const a = realPath(results);
-  const b = realPath(out);
+  const b = join(realPath(dirname(out)), name);
   const holds = (outer: string, inner: string): boolean =>
     inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : outer + sep);
   if (holds(a, b) || holds(b, a)) throw new Error('--out and --results must be apart');
@@ -125,11 +139,14 @@ export async function runScorePrepCli(args: readonly string[], deps: ScorePrepDe
   const plan = parseArgs(args);
   assertApart(plan.results, plan.out, deps.realPath);
 
-  const taskText = new TextDecoder('utf-8', { fatal: true }).decode(
-    await deps.readPlain(plan.instances, MAX_INSTANCES_BYTES),
-  );
+  const taskBytes = await deps.readPlain(plan.instances, MAX_INSTANCES_BYTES);
+  let taskText: string;
+  try {
+    taskText = new TextDecoder('utf-8', { fatal: true }).decode(taskBytes);
+  } catch {
+    throw new Error('the task file is not UTF-8 text');
+  }
   const instances = parseInstances(taskText).map((instance) => instance.instanceId);
-  if (instances.length === 0) throw new Error('the task file names no instance');
 
   const bytes = await deps.readPlain(join(plan.results, 'outcomes.jsonl'), MAX_OUTCOMES_BYTES);
   const rebuilt = rebuildFromOutcomes(bytes, {
@@ -149,14 +166,19 @@ export async function runScorePrepCli(args: readonly string[], deps: ScorePrepDe
     faults: rebuilt.faults,
   };
 
-  // Everything is checked before the first byte is written, so a refusal leaves nothing behind.
+  // Everything is read and checked before the directory is made, so a refusal leaves nothing
+  // behind. A failure after that point leaves the directory, and the error says so.
   await deps.makeNewDir(plan.out);
-  for (const arm of plan.arms) {
-    await deps.writeNew(join(plan.out, `predictions-${arm}.jsonl`), rebuilt.predictions.get(arm) ?? '');
+  try {
+    for (const arm of plan.arms) {
+      await deps.writeNew(join(plan.out, `predictions-${arm}.jsonl`), rebuilt.predictions.get(arm) ?? '');
+    }
+    await deps.writeNew(join(plan.out, 'records.jsonl'), rebuilt.records);
+    await deps.writeNew(join(plan.out, 'runs.jsonl'), rebuilt.runs.map((run) => jsonLine(run)).join(''));
+    await deps.writeNew(join(plan.out, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
+  } catch (error) {
+    throw new Error('writing failed: --out is incomplete; remove it before another try', { cause: error });
   }
-  await deps.writeNew(join(plan.out, 'records.jsonl'), rebuilt.records);
-  await deps.writeNew(join(plan.out, 'runs.jsonl'), rebuilt.runs.map((run) => jsonLine(run)).join(''));
-  await deps.writeNew(join(plan.out, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
 
   deps.write(`outcomes sha256: ${rebuilt.outcomesSha256}\n`);
   deps.write(
@@ -174,5 +196,7 @@ export async function runScorePrepCli(args: readonly string[], deps: ScorePrepDe
   }
   const unscored = states['unscored'] ?? 0;
   if (unscored > 0) deps.write(`${String(unscored)} run(s) are unscored; see runs.jsonl for why\n`);
-  return rebuilt.faultCount > 0 || unscored > 0 ? 3 : 0;
+  const none = (states['not_run'] ?? 0) === rebuilt.runs.length;
+  if (none) deps.write('no run of the batch has a line in the outcomes file\n');
+  return rebuilt.faultCount > 0 || unscored > 0 || none ? 3 : 0;
 }

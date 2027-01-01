@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import { armModelName } from './ablation-record.js';
 import { SCORE_PREP_HELP, runScorePrepCli } from './ablation-score-prep.js';
+import { MAX_OUTCOMES_BYTES } from './ablation-scoring.js';
 import type { ScorePrepDeps } from './ablation-score-prep.js';
 import type { ArmId } from './arms.js';
 
@@ -27,17 +28,31 @@ interface World {
   dirs: string[];
   printed: string[];
   reads: string[];
+  caps: number[];
 }
 
-function world(over: { outcomes?: string | Error; instances?: string; existing?: string[] } = {}): World {
+function world(
+  over: {
+    outcomes?: string | Error;
+    instances?: string | Uint8Array;
+    existing?: string[];
+    real?: Record<string, string>;
+    failWrite?: string;
+  } = {},
+): World {
   const files = new Map<string, string>();
   const dirs: string[] = [...(over.existing ?? [])];
   const printed: string[] = [];
   const reads: string[] = [];
+  const caps: number[] = [];
   const deps: ScorePrepDeps = {
-    readPlain: (path) => {
+    readPlain: (path, maxBytes) => {
       reads.push(path);
-      if (path === '/lap/instances.jsonl') return Promise.resolve(Buffer.from(over.instances ?? INSTANCES));
+      caps.push(maxBytes);
+      if (path === '/lap/instances.jsonl') {
+        const found = over.instances ?? INSTANCES;
+        return Promise.resolve(typeof found === 'string' ? Buffer.from(found) : found);
+      }
       if (path === '/lap/results/outcomes.jsonl') {
         const found = over.outcomes ?? OUTCOMES;
         return found instanceof Error ? Promise.reject(found) : Promise.resolve(Buffer.from(found));
@@ -51,15 +66,18 @@ function world(over: { outcomes?: string | Error; instances?: string; existing?:
     },
     writeNew: (path, text) => {
       if (files.has(path)) return Promise.reject(new Error('exists'));
+      if (over.failWrite !== undefined && path.endsWith(over.failWrite)) {
+        return Promise.reject(new Error('EFBIG SECRET-PATH'));
+      }
       files.set(path, text);
       return Promise.resolve();
     },
-    realPath: (path) => path,
+    realPath: (path) => over.real?.[path] ?? path,
     write: (text) => {
       printed.push(text);
     },
   };
-  return { deps, files, dirs, printed, reads };
+  return { deps, files, dirs, printed, reads, caps };
 }
 
 const ARGS = [
@@ -222,5 +240,62 @@ describe('runScorePrepCli', () => {
     expect(w.printed.join('')).not.toContain('SECRET-MARK');
     expect(w.files.get('/lap/scoring/summary.json')).not.toContain('SECRET-MARK');
     expect(w.files.get('/lap/scoring/runs.jsonl')).not.toContain('SECRET-MARK');
+  });
+
+  it('asks for each file with a size limit, the larger one for the outcomes', async () => {
+    const w = world();
+    await runScorePrepCli(withSha(), w.deps);
+    expect(w.caps).toEqual([64 * 1024 * 1024, MAX_OUTCOMES_BYTES]);
+  });
+
+  it('judges apart by where the directories really are', async () => {
+    const linked = world({ real: { '/own/link/..': '/lap/results' } });
+    const args = withSha().map((arg) => (arg === '/lap/scoring' ? '/own/link/../planted' : arg));
+    await expect(runScorePrepCli(args, linked.deps)).rejects.toThrow(/apart/);
+    const results = world({ real: { '/lap/results': '/lap' } });
+    await expect(runScorePrepCli(withSha(), results.deps)).rejects.toThrow(/apart/);
+    expect(linked.dirs.concat(results.dirs)).toEqual([]);
+  });
+
+  it('refuses an output path that names no new directory', async () => {
+    for (const out of ['/lap/x/..', '/lap/x/.', '/']) {
+      const w = world();
+      const args = withSha().map((arg) => (arg === '/lap/scoring' ? out : arg));
+      await expect(runScorePrepCli(args, w.deps), out).rejects.toThrow(/new directory|apart/);
+      expect(w.dirs, out).toEqual([]);
+    }
+  });
+
+  it('refuses a flag given twice', async () => {
+    const w = world();
+    await expect(runScorePrepCli([...withSha(), '--out', '/lap/other'], w.deps)).rejects.toThrow(
+      /given twice/,
+    );
+    expect(w.dirs).toEqual([]);
+  });
+
+  it('says the output is incomplete when a write fails, without passing on the cause as its message', async () => {
+    const w = world({ failWrite: 'records.jsonl' });
+    let message = '';
+    try {
+      await runScorePrepCli(withSha(), w.deps);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toMatch(/incomplete/);
+    expect(message).not.toContain('SECRET-PATH');
+    expect(w.files.has('/lap/scoring/summary.json')).toBe(false);
+  });
+
+  it('returns 3 when no run of the batch has a line', async () => {
+    const w = world({ outcomes: '' });
+    expect(await runScorePrepCli([...ARGS, '--no-fingerprint'], w.deps)).toBe(3);
+    expect(w.printed.join('')).toMatch(/no run of the batch has a line/);
+  });
+
+  it('refuses a task file that is not UTF-8, by a message of its own', async () => {
+    const w = world({ instances: new Uint8Array([0xff, 0xfe, 0x0a]) });
+    await expect(runScorePrepCli(withSha(), w.deps)).rejects.toThrow(/task file is not UTF-8/);
+    expect(w.dirs).toEqual([]);
   });
 });
