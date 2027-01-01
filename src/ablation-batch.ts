@@ -26,7 +26,7 @@
  */
 
 import { constants } from 'node:fs';
-import { type FileHandle, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
+import { type FileHandle, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
 import {
@@ -101,23 +101,28 @@ export function assertBatch(input: Omit<BatchInput, 'runOne' | 'outDir'>): strin
   return approvedBy === '' ? null : approvedBy;
 }
 
+/** What opening something that is not a plain file fails with: a link, a pipe with no reader, a directory. */
+const NOT_PLAIN = new Set(['ELOOP', 'ENXIO', 'EISDIR']);
+
 /**
  * Opens a file of the output directory, which must be a plain file: a link or
- * anything else found under one of the batch's names is refused, never followed.
+ * anything else found under one of the batch's names is refused, never
+ * followed, and never waited on.
  */
 async function openPlain(file: string, flags: number): Promise<FileHandle> {
+  const notPlain = (cause?: unknown): Error =>
+    new Error(`${basename(file)} in the output directory is not a plain file`, { cause });
   let handle: FileHandle;
   try {
-    handle = await open(file, flags | constants.O_NOFOLLOW, FILE_MODE);
+    // Without O_NONBLOCK, opening a pipe would wait for its other end for ever.
+    handle = await open(file, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, FILE_MODE);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
-      throw new Error(`${basename(file)} in the output directory is not a plain file`, { cause: error });
-    }
+    if (NOT_PLAIN.has((error as NodeJS.ErrnoException).code ?? '')) throw notPlain(error);
     throw error;
   }
   if (!(await handle.stat()).isFile()) {
     await handle.close();
-    throw new Error(`${basename(file)} in the output directory is not a plain file`);
+    throw notPlain();
   }
   return handle;
 }
@@ -147,7 +152,7 @@ function isOutcome(value: unknown): value is AblationOutcome {
 async function readOutcomes(file: string, wanted: ReadonlySet<string>): Promise<AblationOutcome[]> {
   let handle: FileHandle;
   try {
-    handle = await openPlain(file, constants.O_RDWR);
+    handle = await openPlain(file, constants.O_RDONLY);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
@@ -155,13 +160,18 @@ async function readOutcomes(file: string, wanted: ReadonlySet<string>): Promise<
   let text: string;
   try {
     text = await handle.readFile('utf8');
-    if (text !== '' && !text.endsWith('\n')) {
-      const whole = text.slice(0, text.lastIndexOf('\n') + 1);
-      await handle.truncate(Buffer.byteLength(whole, 'utf8'));
-      text = whole;
-    }
   } finally {
     await handle.close();
+  }
+  if (text !== '' && !text.endsWith('\n')) {
+    const whole = text.slice(0, text.lastIndexOf('\n') + 1);
+    const writable = await openPlain(file, constants.O_WRONLY);
+    try {
+      await writable.truncate(Buffer.byteLength(whole, 'utf8'));
+    } finally {
+      await writable.close();
+    }
+    text = whole;
   }
   const outcomes: AblationOutcome[] = [];
   const seen = new Set<string>();
@@ -236,6 +246,10 @@ export async function runBatch(input: BatchInput): Promise<BatchSummary> {
   const approvedBy = assertBatch(input);
   const { instances, arms, runOne, outDir, signal } = input;
   await mkdir(outDir, { recursive: true, mode: 0o700 });
+  // Checked for the directory itself only; what is above it is the caller's choice.
+  if ((await lstat(outDir)).isSymbolicLink()) {
+    throw new Error('the output directory is a link; name the directory itself');
+  }
 
   const lockFile = join(outDir, 'lock');
   let lock;

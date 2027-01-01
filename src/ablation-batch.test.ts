@@ -1,9 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -203,7 +205,55 @@ describe('runBatch', () => {
 
     it('refuses a directory at the outcomes file', async () => {
       mkdirSync(join(outDir, 'outcomes.jsonl'));
-      await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow();
+      await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
+        /outcomes\.jsonl in the output directory is not a plain file/,
+      );
+    });
+
+    it.each(['manifest.json', 'outcomes.jsonl'])(
+      'refuses a pipe at %s without waiting on it, and releases its lock',
+      async (name) => {
+        execFileSync('mkfifo', [join(outDir, name)]);
+        await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
+          /in the output directory (is not a plain file|cannot be read)/,
+        );
+        expect(existsSync(join(outDir, 'lock'))).toBe(false);
+      },
+      5000,
+    );
+
+    it('refuses a pipe that appears at the outcomes file during a run, without waiting on it', async () => {
+      const runOne = vi.fn<RunOne>(async (input) => {
+        execFileSync('mkfifo', [join(outDir, 'outcomes.jsonl')]);
+        return fakeRun()(input);
+      });
+      await expect(runBatch({ instances: [A], arms: ['full'], runOne, outDir })).rejects.toThrow(
+        /not a plain file/,
+      );
+    }, 5000);
+
+    it('replaces a directory left at a temporary name', async () => {
+      mkdirSync(join(outDir, 'records.jsonl.tmp', 'inner'), { recursive: true });
+      await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+      expect(existsSync(join(outDir, 'records.jsonl.tmp'))).toBe(false);
+      expect(lines(join(outDir, 'records.jsonl'))).toHaveLength(1);
+    });
+
+    it('refuses an output directory that is a link', async () => {
+      const real = join(outDir, '..', 'real');
+      const link = join(outDir, '..', 'link');
+      mkdirSync(real);
+      symlinkSync(real, link);
+      await expect(
+        runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir: link }),
+      ).rejects.toThrow(/output directory is a link/);
+      expect(readdirSync(real)).toEqual([]);
+    });
+
+    it('creates the outcomes file for its owner only', async () => {
+      await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+      expect(lstatSync(join(outDir, 'outcomes.jsonl')).mode & 0o777).toBe(0o600);
+      expect(lstatSync(join(outDir, 'records.jsonl')).mode & 0o777).toBe(0o600);
     });
 
     it('refuses a link at the manifest', async () => {
