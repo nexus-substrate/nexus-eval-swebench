@@ -67,7 +67,8 @@ export interface ClonedInstance {
   readonly dispose: () => Promise<void>;
 }
 
-const REPO = /^[\w.-]+\/[\w.-]+$/;
+/** An owner and a name as GitHub forms them: no path steps, and nothing that reads as an option. */
+const REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.{1,2}$)(?!-)[\w.-]{1,100}$/;
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const DEFAULT_GIT_TIMEOUT_MS = 10 * 60 * 1000;
 

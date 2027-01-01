@@ -17,9 +17,10 @@ Usage:
 Required:
   --rows <file>          Full dataset rows: JSON lines, or replies of the Hugging Face rows API.
   --out-dir <dir>        Where to write instances.jsonl, mirror.tsv and selection.json.
-                         Existing files are not overwritten.
+                         Existing files are not overwritten; remove the directory to pick again.
   --count <n>            How many tasks to pick.
   --seed <text>          Any text. The same rows, seed and options give the same tasks.
+                         Write the seed and filters down before looking at the rows.
 
 Options:
   --created-after <date>       Keep only tasks created after this date (UTC).

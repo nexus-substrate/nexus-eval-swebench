@@ -55,10 +55,21 @@ describe('parseRows', () => {
     ]);
   });
 
+  it('reads one reply laid out over many lines, and a file that starts with a byte order mark', () => {
+    const reply = JSON.stringify({ rows: [{ row: row(1) }, { row: row(2) }] }, null, 2);
+    expect(parseRows(reply)).toHaveLength(2);
+    expect(parseRows(`\uFEFF${JSON.stringify(row(1))}\n`)).toHaveLength(1);
+  });
+
+  it('refuses a reply that cut a field short', () => {
+    const reply = JSON.stringify({ rows: [{ row: row(1), truncated_cells: ['problem_statement'] }] });
+    expect(() => parseRows(reply)).toThrow(/row 1: the reply cut some of its fields short/);
+  });
+
   it.each([
     ['text that is not JSON', 'x', /line 1: not JSON/],
-    ['a list', '[]', /line 1: not an object/],
-    ['a reply whose entry has no row', JSON.stringify({ rows: [{}] }), /line 1, row 1: not an object/],
+    ['a list', '[]', /rows: not an object/],
+    ['a reply whose entry has no row', JSON.stringify({ rows: [{}] }), /rows, row 1: not an object/],
     ['nothing', '\n', /holds no row/],
   ])('refuses %s', (_name, content, message) => {
     expect(() => parseRows(content)).toThrow(message);
@@ -131,6 +142,81 @@ describe('pickTasks', () => {
     expect(record.picked).toEqual(['owner__repo-2']);
   });
 
+  it('keeps a statement of exactly the limit', () => {
+    const text = JSON.stringify(row(1, { problem_statement: 'x'.repeat(20) }));
+    expect(pickTasks(text, { count: 1, seed: 's', maxStatementChars: 20 }).tasks).toHaveLength(1);
+    expect(() => pickTasks(text, { count: 1, seed: 's', maxStatementChars: 19 })).toThrow(/only 0 of 1/);
+  });
+
+  it('counts one repository once, whatever the case of its name', () => {
+    const text = [row(1, { repo: 'Owner/Repo' }), row(2, { repo: 'owner/repo' })].map((r) =>
+      JSON.stringify(r),
+    );
+    expect(() => pickTasks(text.join('\n'), { count: 2, seed: 's' })).toThrow(/only 1 of 2/);
+  });
+
+  it('records the whole order, the statements and a hash of the ids', () => {
+    const forward = rowsText(8);
+    const selection = pickTasks(forward, { count: 2, seed: 'pilot', perRepo: 8 });
+    const { record } = selection;
+    expect(record.ranked).toHaveLength(8);
+    expect(record.ranked.slice(0, 2)).toEqual(record.picked);
+    expect(record.statements.map((one) => one.id)).toEqual(record.picked);
+    expect(record.statements[0]?.chars).toBe((selection.tasks[0]?.['problem_statement'] ?? '').length);
+    expect(record.statements[0]?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    const crlf = forward.trim().split('\n').reverse().join('\r\n');
+    expect(pickTasks(crlf, { count: 2, seed: 'pilot', perRepo: 8 }).record.idsSha256).toBe(record.idsSha256);
+  });
+
+  it('ranks by the seed and the id as two separate parts', () => {
+    const text = [row(1, { instance_id: 'b' }), row(2, { instance_id: 'ab' })].map((r) => JSON.stringify(r));
+    const a = pickTasks(text.join('\n'), { count: 2, seed: 'a', perRepo: 2 }).record.ranked;
+    const none = pickTasks(text.join('\n'), { count: 2, seed: 'x', perRepo: 2 }).record.ranked;
+    // Seed "a" with id "b" must not rank as seed "" with id "ab" would.
+    expect([...a].sort()).toEqual(['ab', 'b']);
+    expect(none).toHaveLength(2);
+  });
+
+  it.each([
+    ['2026-02-30', /not a real date/],
+    ['2026-3-4', /not a date in the form/],
+    ['March 4, 2026', /not a date in the form/],
+    ['2026', /not a date in the form/],
+    ['1', /not a date in the form/],
+    ['2026-13-45', /not a real date/],
+  ])('refuses the filter date %j', (date, message) => {
+    expect(() => pickTasks(rowsText(3), { count: 1, seed: 's', createdAfter: date })).toThrow(message);
+  });
+
+  it.each(['2026-03-04', '2026-03-04 10:18:30', '2026-03-04T10:18:30Z', '2026-03-04T10:18:30.123+02:00'])(
+    'takes the filter date %j',
+    (date) => {
+      expect(pickTasks(rowsText(27), { count: 1, seed: 's', createdAfter: date }).tasks).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ['version', 'diff --git a/x b/x'],
+    ['version', 'x'.repeat(33)],
+    ['environment_setup_commit', 'the fix is: return 1'],
+    ['created_at', '2026-03-04 and the fix is: return 1'],
+    ['repo', '../..'],
+    ['repo', 'a/..'],
+    ['repo', '-x/y'],
+    ['repo', 'a/-y'],
+  ])('refuses a row whose %s is %j', (name, value) => {
+    expect(() => pickTasks(JSON.stringify(row(1, { [name]: value })), { count: 1, seed: 's' })).toThrow(
+      /row 1: /,
+    );
+  });
+
+  it('does not repeat a bad date in its message', () => {
+    const bad = JSON.stringify(row(1, { created_at: 'SECRET\u009b' }));
+    expect(() => pickTasks(bad, { count: 1, seed: 's' })).toThrow(
+      /^row 1: created_at is not in the expected form$/,
+    );
+  });
+
   it('lists what to mirror and records how the pick was made', () => {
     const selection = pickTasks(rowsText(8), { count: 2, seed: 'pilot' });
     expect(toMirrorList(selection)).toBe(
@@ -172,7 +258,7 @@ describe('pickTasks', () => {
       'a date that cannot be read',
       JSON.stringify(row(1, { created_at: 'soon' })),
       { createdAfter: '2026-01-01' },
-      /created_at is not a date/,
+      /created_at is not in the expected form/,
     ],
     [
       'a date filter on a row with no date',
@@ -184,7 +270,7 @@ describe('pickTasks', () => {
       'a filter date that cannot be read',
       JSON.stringify(row(1)),
       { createdAfter: 'spring' },
-      /createdAfter is not a date/,
+      /createdAfter is not a date in the form/,
     ],
     ['no seed', JSON.stringify(row(1)), { seed: '' }, /seed is required/],
     ['a count of zero', JSON.stringify(row(1)), { count: 0 }, /count must be/],
@@ -261,6 +347,7 @@ describe('runTasksCli', () => {
     ['no seed', ARGS.slice(0, 6), /--seed is required/],
     ['a count that is not a number', [...ARGS.slice(0, 5), '2.5', ...ARGS.slice(6)], /--count must be/],
     ['a note with a line break', [...ARGS, '--note', 'a\nb'], /--note must be one line/],
+    ['a note that is too long', [...ARGS, '--note', 'x'.repeat(501)], /--note must be one line/],
     ['an unknown flag', [...ARGS, '--all'], /all/],
   ])('refuses %s', (_name, args, message) => {
     const { deps: d, files } = deps();

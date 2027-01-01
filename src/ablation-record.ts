@@ -26,6 +26,20 @@ import type { SweBenchPrediction } from './types.js';
 
 /** A value the harness could not measure. Never read it as zero. */
 export const UNMEASURED = 'unmeasured';
+
+/**
+ * The fields of a dataset row that a run may see. The task picker writes only
+ * these, and the run command line refuses a row that has any other.
+ */
+export const TASK_FIELDS = [
+  'instance_id',
+  'repo',
+  'base_commit',
+  'problem_statement',
+  'version',
+  'created_at',
+  'environment_setup_commit',
+] as const;
 export type Unmeasured = typeof UNMEASURED;
 
 /** Patches above this size are dropped whole, and the record says so. */

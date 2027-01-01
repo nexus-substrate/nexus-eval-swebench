@@ -12,17 +12,9 @@
 import { createHash } from 'node:crypto';
 
 import { assertCheckout } from './ablation-checkout.js';
+import { TASK_FIELDS } from './ablation-record.js';
 
-/** The fields of a row that a run may see. The command line refuses any other. */
-export const TASK_FIELDS = [
-  'instance_id',
-  'repo',
-  'base_commit',
-  'problem_statement',
-  'version',
-  'created_at',
-  'environment_setup_commit',
-] as const;
+export { TASK_FIELDS };
 
 const REQUIRED = ['instance_id', 'repo', 'base_commit', 'problem_statement'] as const;
 
@@ -57,7 +49,13 @@ export interface TaskSelection {
     readonly rowsEligible: number;
     /** Hash of the rows text, so the pick can be tied to the exact input. */
     readonly rowsSha256: string;
+    /** Hash of the sorted instance ids of all rows: the same for the same tasks in any order or layout. */
+    readonly idsSha256: string;
+    /** Every eligible task in pick order, so that the pick can be checked and a changed seed or filter shows. */
+    readonly ranked: readonly string[];
     readonly picked: readonly string[];
+    /** Length and hash of each picked problem statement, which goes to the agents as written. */
+    readonly statements: readonly { readonly id: string; readonly chars: number; readonly sha256: string }[];
   };
 }
 
@@ -75,37 +73,64 @@ export function parseRows(content: string): TaskRow[] {
     const fields = value as Record<string, unknown>;
     if (Array.isArray(fields['rows'])) {
       fields['rows'].forEach((entry, index) => {
-        const inner = (entry as { row?: unknown } | null)?.row;
-        take(inner, `${where}, row ${String(index + 1)}`);
+        const each = `${where}, row ${String(index + 1)}`;
+        const { row, truncated_cells: cut } = (entry ?? {}) as { row?: unknown; truncated_cells?: unknown };
+        if (Array.isArray(cut) && cut.length > 0)
+          throw new Error(`${each}: the reply cut some of its fields short`);
+        take(row, each);
       });
       return;
     }
     rows.push(fields);
   };
-  text.split('\n').forEach((raw, index) => {
-    if (raw.trim() === '') return;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw new Error(`rows line ${String(index + 1)}: not JSON`);
-    }
-    take(parsed, `rows line ${String(index + 1)}`);
-  });
+  let whole: unknown;
+  let isWhole = true;
+  try {
+    // One document, however it is laid out: a saved reply of the rows API.
+    whole = JSON.parse(text);
+  } catch {
+    isWhole = false;
+  }
+  if (isWhole) {
+    take(whole, 'rows');
+  } else {
+    text.split('\n').forEach((raw, index) => {
+      if (raw.trim() === '') return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new Error(`rows line ${String(index + 1)}: not JSON`);
+      }
+      take(parsed, `rows line ${String(index + 1)}`);
+    });
+  }
   if (rows.length === 0) throw new Error('the rows file holds no row');
   return rows;
 }
 
+const DATE = /^(\d{4}-\d{2}-\d{2})([T ]\d{2}:\d{2}:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?$/;
+
 /** Datasets write "2026-03-04 10:18:30" or an ISO form; both are read as UTC. */
 function instant(value: string, what: string): number {
-  const text = value.trim().replace(' ', 'T');
-  const zoned = /(Z|[+-]\d{2}:?\d{2})$/.test(text)
-    ? text
-    : `${text.length === 10 ? `${text}T00:00:00` : text}Z`;
-  const time = Date.parse(zoned);
-  if (Number.isNaN(time)) throw new Error(`${what} is not a date: ${JSON.stringify(value)}`);
+  const match = DATE.exec(value.trim());
+  // The value is not echoed: it is text from a stranger.
+  if (match === null) throw new Error(`${what} is not a date in the form 2026-03-04 or 2026-03-04 10:18:30`);
+  const [, day = '', clock = 'T00:00:00', , zone = 'Z'] = match;
+  const time = Date.parse(`${day}${clock.replace(' ', 'T')}${zone}`);
+  // A day that does not exist, such as 30 February, is moved on by the parser; the day must come back unchanged.
+  if (Number.isNaN(time) || new Date(Date.parse(`${day}T00:00:00Z`)).toISOString().slice(0, 10) !== day) {
+    throw new Error(`${what} is not a real date`);
+  }
   return time;
 }
+
+/** The form each kept field must have, so that nothing else can ride along in it. */
+const SHAPES: Readonly<Record<string, RegExp>> = {
+  version: /^[\w.+-]{1,32}$/,
+  environment_setup_commit: /^[0-9a-f]{40}$/,
+  created_at: DATE,
+};
 
 function strip(row: TaskRow, where: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -113,6 +138,7 @@ function strip(row: TaskRow, where: string): Record<string, string> {
     const value = row[name];
     if (value === undefined || value === null) continue;
     if (typeof value !== 'string') throw new Error(`${where}: ${name} is not text`);
+    if (SHAPES[name]?.test(value) === false) throw new Error(`${where}: ${name} is not in the expected form`);
     out[name] = value;
   }
   for (const name of REQUIRED) {
@@ -129,6 +155,8 @@ function strip(row: TaskRow, where: string): Record<string, string> {
   }
   return out;
 }
+
+const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
 
 function assertOptions(options: PickOptions): void {
   if (!Number.isInteger(options.count) || options.count < 1) {
@@ -147,6 +175,12 @@ function assertOptions(options: PickOptions): void {
  * Picks tasks. The order is by a hash of the seed and the instance id, so it
  * does not depend on the order of the rows, and nothing about a task's content
  * or difficulty enters the choice.
+ *
+ * What this cannot stop: trying seeds or filters until the tasks look good.
+ * The record lists the whole order so a pick can be checked, but only a seed
+ * and filters written down before the rows are looked at rule that out. A
+ * limit on statement length leans the pick toward shorter, likely easier
+ * tasks. One task per repository is even over neither repositories nor tasks.
  */
 export function pickTasks(content: string, options: PickOptions): TaskSelection {
   assertOptions(options);
@@ -172,8 +206,7 @@ export function pickTasks(content: string, options: PickOptions): TaskSelection 
     eligible.push(task);
   });
 
-  const rank = (id: string): string =>
-    createHash('sha256').update(`${options.seed}\u0000${id}`).digest('hex');
+  const rank = (id: string): string => sha256(`${options.seed}\u0000${id}`);
   const ordered = eligible
     .map((task) => ({ task, rank: rank(task['instance_id'] ?? '') }))
     .sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0));
@@ -182,7 +215,8 @@ export function pickTasks(content: string, options: PickOptions): TaskSelection 
   const perRepoCount = new Map<string, number>();
   for (const { task } of ordered) {
     if (tasks.length === options.count) break;
-    const repo = task['repo'] ?? '';
+    // GitHub takes names in any case as one repository.
+    const repo = (task['repo'] ?? '').toLowerCase();
     const used = perRepoCount.get(repo) ?? 0;
     if (used >= perRepo) continue;
     perRepoCount.set(repo, used + 1);
@@ -206,8 +240,15 @@ export function pickTasks(content: string, options: PickOptions): TaskSelection 
       perRepo,
       rowsRead: rows.length,
       rowsEligible: eligible.length,
-      rowsSha256: createHash('sha256').update(content).digest('hex'),
+      rowsSha256: sha256(content),
+      idsSha256: sha256([...seen].sort().join('\n')),
+      ranked: ordered.map(({ task }) => task['instance_id'] ?? ''),
       picked: tasks.map((task) => task['instance_id'] ?? ''),
+      statements: tasks.map((task) => ({
+        id: task['instance_id'] ?? '',
+        chars: (task['problem_statement'] ?? '').length,
+        sha256: sha256(task['problem_statement'] ?? ''),
+      })),
     },
   };
 }
