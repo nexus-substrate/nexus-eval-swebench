@@ -55,24 +55,54 @@ HEAD` prints it. Install it into a fresh Python environment.
 one, the install takes whatever versions the index serves that day, and the run
 is not repeatable. Write down `pip freeze` at the least.
 
-## S3. Make the rows file, on the laptop — not built
+## S3. Make the rows file, on the laptop
 
 The tool accepts a local `.json` or `.jsonl` file of rows as `--dataset_name`,
-and then loads nothing from the dataset. That file has to be made and checked
-by a command this repository does not have yet. It must:
+and then loads nothing from the dataset. `nexus-eval-ablation-score-rows` makes
+that file. **It has been run on made-up rows only.** Give it the full rows the
+pick was made from and the `selection.json` the pick wrote:
 
-- hold exactly the picked tasks, each row compared with the pick on every field
-  but the image name;
-- refuse a row with no `install_config`: the tool then takes the row's settings
+```sh
+node ~/nexus-eval-swebench/dist/ablation-score-rows-main.js \
+  --rows <the full rows file the pick read> \
+  --selection ~/ablation/pilot-pick/selection.json --out ~/ablation/pilot-rows
+```
+
+It refuses rows whose fingerprint is not the one the pick recorded, so the rows
+are the ones the pick was made from and not a later state of the dataset. It
+writes `rows.jsonl` with the picked rows, whole, and `rows-record.json`, and
+leaves out, with a reason:
+
+- a row with no `install_config`: the tool then takes the row's settings
   from tables of its own, some of which add a capability, and a check of the
   row alone would not see them;
-- refuse a row that asks for any Linux capability (the tool passes
+- a row that asks for any Linux capability (the tool passes
   `install_config.docker_specs.run_args.cap_add` to the container);
-- refuse a row that names no image, since the tool would then pull an image it
+- a row that names no image, since the tool would then pull an image it
   names itself from the namespace, or build one if the namespace is empty;
-- refuse a row for which the tool would fetch a requirements or environment
+- a row for which the tool would fetch a requirements or environment
   file itself, since that fetch happens on the host and, with the network
-  closed, ends the whole call.
+  closed, ends the whole call;
+- a row with no usable test command or Python version, since the tool then
+  stops for every row of the file, not only this one.
+
+A row whose container settings are not in form counts as asking for a
+capability, and one whose image name is not a plain ASCII image reference
+counts as naming none. These are the cases found by reading the tool's source;
+a row of some other odd shape may still stop the call.
+
+Exit 0 means every picked row was kept; exit 3 means some were left out, and a
+task left out here cannot be scored in any arm. When every row is left out it
+writes nothing and exits 2.
+
+The image names in `rows-record.json` are text written by strangers. A name
+that passed the check is well-formed, not trusted: read each one before S4,
+pull only from the registry and namespace you expect, and put the name in
+single quotes.
+
+`rows.jsonl` holds the fix and the tests. It goes to the scoring machine only.
+Keep it and the full rows file out of reach of any agent session on the laptop,
+and delete `rows.jsonl` there when scoring is over.
 
 Passing these does not make a row safe. Its commands run as root in the
 container, so a row is trusted as much as its image.

@@ -19,7 +19,8 @@
     "nexus-eval-ablation-tasks": "dist/ablation-tasks-main.js",
     "nexus-eval-ablation-mirror": "dist/ablation-mirror-main.js",
     "nexus-eval-ablation-score-prep": "dist/ablation-score-prep-main.js",
-    "nexus-eval-ablation-score-read": "dist/ablation-score-read-main.js"
+    "nexus-eval-ablation-score-read": "dist/ablation-score-read-main.js",
+    "nexus-eval-ablation-score-rows": "dist/ablation-score-rows-main.js"
   },
   "scripts": {
     "build": "tsc",
