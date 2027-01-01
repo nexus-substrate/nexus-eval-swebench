@@ -82,7 +82,7 @@ type Flag = (typeof FLAGS)[number];
 const isFlag = (arg: string): arg is Flag => (FLAGS as readonly string[]).includes(arg);
 
 /** A run id becomes a directory name and part of a file name, so it is held to plain characters. */
-const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function parseArgs(args: readonly string[]): Plan {
   const values = new Map<Flag, string>();
@@ -254,6 +254,7 @@ export async function runScoreReadCli(args: readonly string[], deps: ScoreReadDe
             arm: plan.arm,
             ...verdict,
             ...(faulted.has(verdict.instanceId) ? { fault: true } : {}),
+            runId: plan.runId,
             runsSha256,
           }),
         )

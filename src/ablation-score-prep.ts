@@ -195,7 +195,11 @@ export async function runScorePrepCli(args: readonly string[], deps: ScorePrepDe
       await deps.writeNew(join(plan.out, `predictions-${arm}.jsonl`), rebuilt.predictions.get(arm) ?? '');
     }
     await deps.writeNew(join(plan.out, 'records.jsonl'), rebuilt.records);
-    await deps.writeNew(join(plan.out, 'runs.jsonl'), rebuilt.runs.map((run) => jsonLine(run)).join(''));
+    // The fingerprint of the outcomes makes this file differ between two batches whose runs ended alike.
+    await deps.writeNew(
+      join(plan.out, 'runs.jsonl'),
+      rebuilt.runs.map((run) => jsonLine({ ...run, outcomesSha256: rebuilt.outcomesSha256 })).join(''),
+    );
     await deps.writeNew(join(plan.out, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
   } catch (error) {
     throw new Error('writing failed: --out is incomplete; remove it before another try', { cause: error });

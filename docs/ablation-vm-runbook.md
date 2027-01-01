@@ -340,7 +340,7 @@ The output directory must not exist yet. It prints how many runs are `to_score`,
 `empty_patch`, `refused`, `not_started` (the checkout could not be made, so no
 agent ran), `unscored` and `not_run`, and when any run was refused, how many per
 arm. `summary.json` has the counts by arm and the instances refused
-in any arm; arms are compared only on the other instances.
+in any arm; arms are compared only on instances every arm was measured on.
 Exit 0 does not mean no run was refused, and the list is what the results file claims, not a
 measurement.
 

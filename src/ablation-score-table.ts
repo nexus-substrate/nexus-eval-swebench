@@ -12,7 +12,9 @@
  *   `error` and a run that was cut off included. A patch can cause an error,
  *   and an arm can run into the time limit, so leaving these out would let an
  *   arm drop its own failures. The cost is that a fault of a machine, or a
- *   login that ran out, counts against an arm too: they are counted apart.
+ *   login that ran out, counts against an arm too. Errors and runs that were
+ *   cut off are counted apart; a pipeline that went on after its calls failed
+ *   ends as an empty patch with no cause known.
  *
  * It counts and draws no conclusion: no rate, no interval, no test. A resolved
  * verdict is what the evaluation tool said, and a patch can forge one.
@@ -26,6 +28,7 @@ import { join } from 'node:path';
 import { assertInstanceId, jsonLine } from './ablation-record.js';
 import { CUT_OFFS, PRE_SCORE_STATES, SCORE_VERDICTS } from './ablation-scoring.js';
 import type { CutOff, PreScoreState, ScoreVerdict } from './ablation-scoring.js';
+import { RUN_ID } from './ablation-score-read.js';
 import { anyStubbedStagesOf, isAnyArmId } from './arms.js';
 import type { AnyArmId, OneTaskStubbedStage } from './arms.js';
 
@@ -77,6 +80,8 @@ export interface ArmTotal {
   readonly arm: AnyArmId;
   /** The stages that were stubbed. An arm is not readable beside another without them. */
   readonly stubbed: readonly OneTaskStubbedStage[];
+  /** The scoring run the arm's verdicts were read from, or null when it had no patch to score. */
+  readonly runId: string | null;
   readonly resolved: number;
   /** The compared instances: the same number for every arm. */
   readonly of: number;
@@ -188,16 +193,19 @@ function readVerdicts(
   files: readonly string[],
   runsSha256: string,
   states: ReadonlyMap<string, Run>,
-): Map<string, Verdict> {
+): { verdicts: Map<string, Verdict>; runIds: Map<string, string> } {
   const found = new Map<string, Verdict>();
+  const runIds = new Map<string, string>();
   files.forEach((text, index) => {
     for (const { fields, where } of objectsOf(text, `verdicts file ${String(index + 1)}`)) {
-      const { arm, instanceId, verdict, fault, fromPatchWritableLog, ungradable } = fields;
+      const { arm, instanceId, verdict, runId, fault, fromPatchWritableLog, ungradable } = fields;
       const flags = [fault, fromPatchWritableLog, ungradable];
       if (
         typeof arm !== 'string' ||
         typeof instanceId !== 'string' ||
         !isOneOf(verdict, READ_VERDICTS) ||
+        typeof runId !== 'string' ||
+        !RUN_ID.test(runId) ||
         !flags.every((flag) => flag === undefined || flag === true)
       ) {
         throw new Error(`${where}: not a verdict as score-read writes one`);
@@ -210,6 +218,10 @@ function readVerdicts(
       if (state === undefined) throw new Error(`${where}: the run is not in the runs file`);
       if (state !== 'to_score') throw new Error(`${where}: the run was not marked for scoring`);
       if (found.has(id)) throw new Error(`${where}: the run has more than one verdict`);
+      if ((runIds.get(arm) ?? runId) !== runId) {
+        throw new Error(`${where}: the arm has verdicts of more than one scoring run`);
+      }
+      runIds.set(arm, runId);
       found.set(id, {
         verdict,
         fault: fault === true,
@@ -218,7 +230,7 @@ function readVerdicts(
       });
     }
   });
-  return found;
+  return { verdicts: found, runIds };
 }
 
 /** No usable instance is an answer too: nothing can be compared, and the table says so. */
@@ -249,7 +261,7 @@ function tallyOf(results: readonly TableResult[]): Tally {
 
 export function buildScoreTable(input: TableInput): ScoreTable {
   const { arms, ids, states } = readRuns(input.runs);
-  const verdicts = readVerdicts(input.verdicts, input.runsSha256, states);
+  const { verdicts, runIds } = readVerdicts(input.verdicts, input.runsSha256, states);
   const usable = readUsable(input.usable, ids);
 
   const outcomeOf = (arm: AnyArmId, instanceId: string): ScoreVerdict => {
@@ -310,6 +322,7 @@ export function buildScoreTable(input: TableInput): ScoreTable {
     return {
       arm,
       stubbed: anyStubbedStagesOf(arm),
+      runId: runIds.get(arm) ?? null,
       resolved: compared.filter((id) => resolved(arm, id)).length,
       of: compared.length,
       compared: tallyOf(own.filter((result) => result.compared)),
@@ -354,9 +367,11 @@ Writes results.jsonl (one line per arm and instance) and table.json.
 An instance counts only when every arm was measured on it. One that is unusable, or is refused,
 not_started, unscored or not_run in any arm, is left out of every arm. That can take a win from
 another arm, and a file altered on the run machine could bring it about: read what was left out.
-On the others, anything but resolved counts against the arm, whoever caused it. A run that was cut
-off (its pipeline threw, or it met the time limit) and an error can be a machine's fault or a login
-that ran out; they are printed beside the total, and so are verdicts a patch could influence.
+On the others, anything but resolved counts against the arm, whoever caused it. Under each total are
+the runs that were cut off (the pipeline threw, or met the time limit) and the errors. They do not
+show every outage: a pipeline goes on when a call to a model fails, so a login or quota that ran out
+can end as an empty patch whose cause is not known. Any resolved verdict can be forged by its patch;
+only timeouts have a count of their own for that.
 Exit 0: every instance was compared, and no scoring fault counts in a total.
 Exit 3: written, but an instance was left out of every arm, or a scoring fault counts in a total.
 Exit 2: refused or failed. A failure while writing leaves --out incomplete, and says so.
@@ -466,17 +481,19 @@ export async function runScoreTableCli(args: readonly string[], deps: ScoreTable
   for (const total of table.arms) {
     const { compared, all } = total;
     const stubbed = total.stubbed.length === 0 ? 'none' : total.stubbed.join(', ');
+    const noCause = compared.outcomes.empty_patch - compared.cutOffByPipeline - compared.cutOffByTimeout;
     const n = (name: ScoreVerdict): string => String(all.outcomes[name]);
     deps.write(
-      `${total.arm}: resolved ${String(total.resolved)} of ${String(total.of)} compared; stubbed: ${stubbed}\n` +
+      `${total.arm}: resolved ${String(total.resolved)} of ${String(total.of)} compared; stubbed: ${stubbed}; scoring run: ${total.runId ?? 'none'}\n` +
         `  counted against it: unresolved ${String(compared.outcomes.unresolved)}, ` +
         `did not apply ${String(compared.outcomes.patch_did_not_apply)}, ` +
         `test timeout ${String(compared.outcomes.timeout)}, ` +
         `error ${String(compared.outcomes.error)} (scoring fault ${String(compared.faults)}, ` +
         `ungradable ${String(compared.ungradable)}), ` +
         `empty patch ${String(compared.outcomes.empty_patch)} ` +
-        `(pipeline threw ${String(compared.cutOffByPipeline)}, time limit ${String(compared.cutOffByTimeout)})\n` +
-        `  verdicts from a log a patch can write: ${String(compared.fromPatchWritableLog)}\n` +
+        `(pipeline threw ${String(compared.cutOffByPipeline)}, time limit ${String(compared.cutOffByTimeout)}, ` +
+        `cause not known ${String(noCause)})\n` +
+        `  timeouts read from a log a patch can write: ${String(compared.fromPatchWritableLog)}\n` +
         `  of all ${String(table.instances)}: unusable ${n('unusable_task')}, refused ${n('refused')}, ` +
         `not started ${n('not_started')}, unscored ${n('unscored')}, not run ${n('not_run')}; ` +
         `resolved but left out ${String(total.resolvedLeftOut)}\n`,

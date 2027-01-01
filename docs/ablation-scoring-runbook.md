@@ -216,7 +216,9 @@ change the images, the tool or the rows file under the next arm, and could make
 any check run inside the machine say what it liked.
 
 If an image's digest has changed since S4, stop: revert to `clean`, and only
-then open the network, fetch, close it, take a new `clean` and do S6 again.
+then open the network, fetch, close it, take a new `clean` and do S6 again. Then
+score every arm again, those already scored included, as under "Scoring again"
+in S8: their verdicts were made on other images.
 
 ## S8. Bring the run out and read it, on the laptop
 
@@ -244,7 +246,7 @@ reads as an error, and a run that lost its summary cannot be read at all. Then, 
 node ~/nexus-eval-swebench/dist/ablation-score-read-main.js \
   --run-dir "$dest" --run-id <arm>-<date>-1 --arm <arm> \
   --runs ~/ablation/pilot-scoring/runs.jsonl --timeout 1800 \
-  --out ~/ablation/pilot-verdicts-<arm>
+  --out ~/ablation/pilot-verdicts-<arm>-1
 ```
 
 Give `--timeout` the same number the run was given. This command has been run
@@ -260,8 +262,10 @@ on: a lost file or an id left out of `--instance_ids` looks like a failed patch.
 **Scoring again.** When a fault of the machine spoiled a run, decide before
 looking at any total, and score every arm again on all its tasks, from S7, under
 new run ids. Scoring only the tasks or the arm that did badly gives them another
-try. Keep the discarded run and report that it happened. S9 takes one verdicts
-file per arm.
+try. Keep the discarded run and report that it happened. The number at the end
+of a run id and of the directories in S8 and S9 is the attempt: raise it for
+every arm at once. S9 prints the run id each arm's verdicts came from; check
+that they are all of the same attempt.
 
 When the last arm is out, revert the scoring machine to `clean` once more.
 
@@ -274,9 +278,9 @@ left out of every arm.
 ```sh
 node ~/nexus-eval-swebench/dist/ablation-score-table-main.js \
   --runs ~/ablation/pilot-scoring/runs.jsonl \
-  --verdicts ~/ablation/pilot-verdicts-full/verdicts.jsonl \
-  --verdicts ~/ablation/pilot-verdicts-minus-qa/verdicts.jsonl \
-  --usable ~/ablation/pilot-usable.txt --out ~/ablation/pilot-table
+  --verdicts ~/ablation/pilot-verdicts-full-1/verdicts.jsonl \
+  --verdicts ~/ablation/pilot-verdicts-minus-qa-1/verdicts.jsonl \
+  --usable ~/ablation/pilot-usable.txt --out ~/ablation/pilot-table-1
 ```
 
 **It has been run on made-up files only.** The rules were fixed before any patch
@@ -296,11 +300,14 @@ Both rules have a price, and the output shows it:
   stopped does this, and so could a file altered on the run machine. Read what
   was left out, and the number of resolved patches that went with it.
 - A machine's fault, or a login or quota that ran out during the batch, counts
-  against an arm like a failure of its own. Runs that were cut off and errors
-  are printed under each total. An arm with many more of them than another is a
-  reason to run the batch again, not a result.
+  against an arm like a failure of its own. Errors and runs that were cut off
+  are printed under each total, but they do not show every outage: the pipeline
+  goes on when a call to a model fails, and such a run ends as an empty patch
+  whose cause is not known. An arm with many more of any of these than another
+  is a reason to look into the batch and run it again, not a result.
 
-A verdict is counted only with the runs file it was read for. Exit 3 means an
+A verdict is counted only with the batch it was read for, told by the
+fingerprint of its results file. Exit 3 means an
 instance was left out, or a scoring fault counts in a total. For every two arms
 it also prints how they did instance by instance.
 

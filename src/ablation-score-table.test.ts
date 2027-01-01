@@ -14,7 +14,7 @@ const verdict = (
   instanceId: string,
   value: string,
   over: Record<string, unknown> = {},
-): string => line({ arm, instanceId, verdict: value, runsSha256: RUNS_SHA, ...over });
+): string => line({ arm, instanceId, verdict: value, runId: `${arm}-1`, runsSha256: RUNS_SHA, ...over });
 const table = (input: Omit<TableInput, 'runsSha256'>) => buildScoreTable({ runsSha256: RUNS_SHA, ...input });
 
 const A = 'a__a-1';
@@ -285,6 +285,24 @@ describe('buildScoreTable', () => {
     ['a usable id that is not in the runs', { usable: `${A}\n${C}` }, /usable/],
     ['a usable id listed twice', { usable: `${A}\n${A}` }, /usable/],
     [
+      'verdicts of two scoring runs for one arm',
+      {
+        runs: two([A, B]),
+        verdicts: [...good.verdicts, verdict('full', B, 'resolved', { runId: 'full-2' })],
+      },
+      /more than one scoring run/,
+    ],
+    [
+      'a verdict with no run id',
+      { verdicts: [verdict('full', A, 'resolved', { runId: undefined })] },
+      /not a verdict/,
+    ],
+    [
+      'a run id that is not one',
+      { verdicts: [verdict('full', A, 'resolved', { runId: 'a\u001b[31m' })] },
+      /not a verdict/,
+    ],
+    [
       'a verdict read for another runs file',
       { verdicts: [verdict('full', A, 'resolved', { runsSha256: 'f'.repeat(64) })] },
       /another runs file/,
@@ -401,13 +419,13 @@ describe('runScoreTableCli', () => {
     expect(w.printed.join('')).toBe(
       [
         'compared: 2 of 2 instances',
-        'full: resolved 2 of 2 compared; stubbed: none',
-        '  counted against it: unresolved 0, did not apply 0, test timeout 0, error 0 (scoring fault 0, ungradable 0), empty patch 0 (pipeline threw 0, time limit 0)',
-        '  verdicts from a log a patch can write: 0',
+        'full: resolved 2 of 2 compared; stubbed: none; scoring run: full-1',
+        '  counted against it: unresolved 0, did not apply 0, test timeout 0, error 0 (scoring fault 0, ungradable 0), empty patch 0 (pipeline threw 0, time limit 0, cause not known 0)',
+        '  timeouts read from a log a patch can write: 0',
         '  of all 2: unusable 0, refused 0, not started 0, unscored 0, not run 0; resolved but left out 0',
-        'single-shot: resolved 1 of 2 compared; stubbed: research, plan, vote, decompose, qaReview',
-        '  counted against it: unresolved 0, did not apply 0, test timeout 0, error 1 (scoring fault 0, ungradable 1), empty patch 0 (pipeline threw 0, time limit 0)',
-        '  verdicts from a log a patch can write: 0',
+        'single-shot: resolved 1 of 2 compared; stubbed: research, plan, vote, decompose, qaReview; scoring run: single-shot-1',
+        '  counted against it: unresolved 0, did not apply 0, test timeout 0, error 1 (scoring fault 0, ungradable 1), empty patch 0 (pipeline threw 0, time limit 0, cause not known 0)',
+        '  timeouts read from a log a patch can write: 0',
         '  of all 2: unusable 0, refused 0, not started 0, unscored 0, not run 0; resolved but left out 0',
         'full and single-shot: both 1, only full 1, only single-shot 0, neither 0',
         '',
@@ -447,6 +465,17 @@ describe('runScoreTableCli', () => {
     });
     expect(await runScoreTableCli(ARGS, w.deps)).toBe(3);
     expect(w.printed.join('')).toMatch(/1 scoring fault\(s\) count in the totals/);
+  });
+
+  it('says how many runs ended without a patch and with no cause known', async () => {
+    const empty = (id: string, over = {}): string =>
+      line({ instanceId: id, arm: 'full', state: 'empty_patch', ...over });
+    const runs = empty(A) + empty(B, { cutOffBy: 'timeout' }) + empty(C);
+    const w = world({ files: { '/lap/runs.jsonl': runs, '/lap/usable.txt': [A, B, C].join('\n') } });
+    const args = ['--runs', '/lap/runs.jsonl', '--usable', '/lap/usable.txt', '--out', '/lap/table'];
+    expect(await runScoreTableCli(args, w.deps)).toBe(0);
+    expect(w.printed.join('')).toMatch(/empty patch 3 \(pipeline threw 0, time limit 1, cause not known 2\)/);
+    expect(w.printed.join('')).toMatch(/stubbed: none; scoring run: none/);
   });
 
   it('needs no verdicts when no run had a patch to score', async () => {

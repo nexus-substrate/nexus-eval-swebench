@@ -119,7 +119,11 @@ describe('runScorePrepCli', () => {
     const runs = (w.files.get('/lap/scoring/runs.jsonl') ?? '')
       .split('\n')
       .filter((row) => row !== '')
-      .map((row) => JSON.parse(row) as { instanceId: string; arm: string; state: string });
+      .map(
+        (row) =>
+          JSON.parse(row) as { instanceId: string; arm: string; state: string; outcomesSha256: string },
+      );
+    expect(runs.every((run) => run.outcomesSha256 === sha(OUTCOMES))).toBe(true);
     expect(runs.map((run) => `${run.arm}/${run.instanceId}/${run.state}`)).toEqual([
       'full/a__a-1/to_score',
       'full/b__b-2/empty_patch',

@@ -37,7 +37,7 @@ import type { AnyArmId } from './arms.js';
  *
  * `refused` is a run the harness would not start on its checkout. It has no
  * patch, and it is not an empty patch: the arm was never given the task. A
- * table compares arms only on the tasks none of them refused.
+ * table compares arms only on the tasks every arm was measured on.
  *
  * `not_started` is a run whose checkout could not be made, so that no agent
  * was started: a fault of the run machine or the network, not of the arm.
@@ -98,8 +98,8 @@ export interface RunState {
   readonly reason?: string;
   /**
    * Given for an empty patch of a run that was cut off: its pipeline threw, or
-   * it met the time limit. It counts as the arm's own failure, but a login or a
-   * quota that ran out looks the same, so a table shows these apart.
+   * it met the time limit. A login or quota that ran out may end here, but need
+   * not: the pipeline goes on when a call fails, and then no cause is given.
    */
   readonly cutOffBy?: CutOff;
 }
