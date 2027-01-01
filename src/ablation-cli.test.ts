@@ -29,13 +29,14 @@ const BASE = ['--instances', 'in.jsonl', '--arms', 'full,minus-qa', '--out', '/o
 const ARGS = [...BASE, '--isolation', 'container'];
 
 interface Seen {
+  readonly mirrors: (string | undefined)[];
   readonly runnerConfigs: unknown[];
   readonly batches: BatchInput[];
   output: string;
 }
 
 function deps(over: Partial<AblationCliDeps> = {}): { deps: AblationCliDeps; seen: Seen } {
-  const seen: Seen = { runnerConfigs: [], batches: [], output: '' };
+  const seen: Seen = { mirrors: [], runnerConfigs: [], batches: [], output: '' };
   const runOne: BatchInput['runOne'] = () => Promise.reject(new Error('a stand-in runner was called'));
   return {
     seen,
@@ -45,7 +46,8 @@ function deps(over: Partial<AblationCliDeps> = {}): { deps: AblationCliDeps; see
       realPath: (path) => path,
       assertHome: () => Promise.resolve(),
       assertWorkRoot: () => Promise.resolve(),
-      createRunner: (config) => {
+      createRunner: (config, mirror) => {
+        seen.mirrors.push(mirror);
         seen.runnerConfigs.push(config);
         return runOne;
       },
@@ -237,6 +239,29 @@ describe('runAblationCli', () => {
     const { deps: d, seen } = deps();
     await runAblationCli(ARGS, d);
     expect(seen.runnerConfigs[0]).not.toHaveProperty('passEnv');
+  });
+
+  it('takes repositories from GitHub unless a mirror is named', async () => {
+    const { deps: d, seen } = deps();
+    await runAblationCli(ARGS, d);
+    expect(seen.mirrors).toEqual([undefined]);
+    expect(seen.output).toContain('repositories from: GitHub');
+  });
+
+  it('hands a named mirror to the runner, as a full path', async () => {
+    const { deps: d, seen } = deps();
+    await runAblationCli([...ARGS, '--mirror', '/m'], d);
+    expect(seen.mirrors).toEqual(['/m']);
+    expect(seen.output).toContain('repositories from: /m');
+  });
+
+  it.each([
+    [['--mirror', '/w/m'], /--mirror must not be inside --work-root/],
+    [['--mirror', '/h/m', '--home', '/h'], /--mirror must not be inside --home/],
+    [['--mirror', '/m', '--work-root', '/m/w'], /--work-root must not be inside --mirror/],
+  ])('refuses a mirror that overlaps where the agents work: %j', async (extra, message) => {
+    const { deps: d } = deps();
+    await expect(runAblationCli([...ARGS, ...extra], d)).rejects.toThrow(message);
   });
 
   it('passes the approval on', async () => {

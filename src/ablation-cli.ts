@@ -33,6 +33,8 @@ Required:
                           sign of a container is found (a guard against accidents, not a proof).
 
 Options:
+  --mirror <dir>          Take repositories from this local mirror instead of GitHub. Build it with
+                          nexus-eval-ablation-mirror: it must hold only each task's base commit.
   --home <dir>            Home directory for the runs (the one holding the CLI logins). The run's
                           agents can read it. Default: a fresh empty directory per run.
   --disable-cli <list>    Comma-separated CLI slots the pipeline must not use, e.g. opencode.
@@ -54,6 +56,8 @@ export interface AblationPlan {
   readonly workRoot: string;
   readonly isolation: Isolation;
   readonly home?: string;
+  /** A local mirror to take repositories from, as a full path. */
+  readonly mirror?: string;
   readonly disabledClis: readonly string[];
   readonly timeoutMs?: number;
   readonly logDir?: string;
@@ -74,7 +78,11 @@ export interface AblationCliDeps {
   /** Refuses a work root inside a repository. `assertOutsideRepository` in a real run. */
   readonly assertWorkRoot: (workRoot: string) => Promise<void>;
   /** Builds the function that runs one instance under one arm. */
-  readonly createRunner: (config: Omit<ProcessConfig, 'clone' | 'childEntry'>) => BatchInput['runOne'];
+  readonly createRunner: (
+    config: Omit<ProcessConfig, 'clone' | 'childEntry'>,
+    /** The local mirror to take repositories from, when one was named. */
+    mirror?: string,
+  ) => BatchInput['runOne'];
   readonly runBatch: (input: BatchInput) => Promise<BatchSummary>;
   readonly write: (text: string) => void;
   readonly signal?: AbortSignal;
@@ -120,6 +128,7 @@ export function assertApart(plan: AblationPlan, realPath: (path: string) => stri
     ['--out', plan.outDir],
     ['--instances', plan.instancesFile],
     ...(plan.logDir !== undefined ? [['--log-dir', plan.logDir]] : []),
+    ...(plan.mirror !== undefined ? [['--mirror', plan.mirror]] : []),
   ].map(([flag, path]) => [flag, realPath(path as string)] as const);
   for (const [keptFlag, keptPath] of kept) {
     for (const [reachFlag, reachPath] of reach) {
@@ -253,6 +262,7 @@ export function parseAblationArgs(
       'work-root': { type: 'string' },
       isolation: { type: 'string' },
       home: { type: 'string' },
+      mirror: { type: 'string' },
       'disable-cli': { type: 'string' },
       'timeout-ms': { type: 'string' },
       'log-dir': { type: 'string' },
@@ -280,6 +290,7 @@ export function parseAblationArgs(
     workRoot: resolve(required(values['work-root'], '--work-root')),
     isolation: isolation as Isolation,
     ...(values.home !== undefined && { home: resolve(values.home) }),
+    ...(values.mirror !== undefined && { mirror: resolve(values.mirror) }),
     disabledClis: list(values['disable-cli']),
     ...(timeoutMs !== undefined && { timeoutMs }),
     ...(values['log-dir'] !== undefined && { logDir: resolve(values['log-dir']) }),
@@ -297,6 +308,7 @@ function describe(plan: AblationPlan): string {
     `runs: ${String(runs)}, each one calls models`,
     `isolation: ${plan.isolation}`,
     `home: ${plan.home ?? 'a fresh empty directory per run'}`,
+    `repositories from: ${plan.mirror ?? 'GitHub'}`,
     `CLI slots switched off: ${plan.disabledClis.length > 0 ? plan.disabledClis.join(', ') : 'none'}`,
     `voters: ${plan.quick ? 'three' : 'seven'}`,
     `approved by: ${plan.approvedBy ?? 'nobody (pilot size)'}`,
@@ -328,15 +340,18 @@ export async function runAblationCli(args: readonly string[], deps: AblationCliD
   assertApart(plan, deps.realPath);
   await deps.assertWorkRoot(plan.workRoot);
   if (plan.home !== undefined) await deps.assertHome(plan.home, plan.isolation);
-  const runOne = deps.createRunner({
-    workRoot: plan.workRoot,
-    isolation: plan.isolation,
-    disabledClis: plan.disabledClis,
-    stageSettings: { quickMode: plan.quick },
-    ...(plan.home !== undefined && { home: plan.home }),
-    ...(plan.timeoutMs !== undefined && { timeoutMs: plan.timeoutMs }),
-    ...(plan.logDir !== undefined && { logDir: plan.logDir }),
-  });
+  const runOne = deps.createRunner(
+    {
+      workRoot: plan.workRoot,
+      isolation: plan.isolation,
+      disabledClis: plan.disabledClis,
+      stageSettings: { quickMode: plan.quick },
+      ...(plan.home !== undefined && { home: plan.home }),
+      ...(plan.timeoutMs !== undefined && { timeoutMs: plan.timeoutMs }),
+      ...(plan.logDir !== undefined && { logDir: plan.logDir }),
+    },
+    plan.mirror,
+  );
   deps.write(describe(plan));
   if (!plan.confirmed) {
     deps.write('Nothing was run. Add --confirm-model-calls to start.\n');

@@ -47,7 +47,7 @@ export interface CloneConfig {
   /** Directory that holds the scratch checkouts. Refused when it is inside a repository. */
   readonly workRoot: string;
   /** Where to clone a repository from. Defaults to its GitHub address. */
-  readonly cloneSource?: (repo: string) => string;
+  readonly cloneSource?: (repo: string, baseCommit: string) => string;
   /** Allows a clone from a local path. For tests with a fixture repository only. */
   readonly allowLocalSource?: boolean;
   /** Limit for each git command, in milliseconds. Defaults to ten minutes. */
@@ -116,7 +116,7 @@ const MAX_OUTPUT_BYTES = 1024 * 1024;
  * Runs git in its own process group, so that a timeout stops its helpers too.
  * The error carries the subcommand only: git's own message can hold paths.
  */
-function runGit(
+export function runGit(
   cwd: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
@@ -165,7 +165,7 @@ function runGit(
   });
 }
 
-function githubSource(repo: string): string {
+export function githubSource(repo: string): string {
   return `https://github.com/${repo}.git`;
 }
 
@@ -253,7 +253,7 @@ export function createClone(config: CloneConfig): CloneInstance {
         '--no-tags',
         '--no-recurse-submodules',
         '--',
-        source(repo),
+        source(repo, baseCommit),
         baseCommit,
       ]);
       await git(directory, [

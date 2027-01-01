@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { runBatch } from './ablation-batch.js';
 import { assertOutsideRepository, createClone } from './ablation-checkout.js';
 import { inContainer, readText, realPathOf, runAblationCli } from './ablation-cli.js';
+import { mirrorPath } from './ablation-mirror.js';
 import { assertHome, createProcessRunner } from './ablation-process.js';
 
 // The first signal cancels the batch, which then finishes its files and removes
@@ -33,10 +34,16 @@ try {
     realPath: realPathOf,
     assertHome,
     assertWorkRoot: (workRoot) => assertOutsideRepository(workRoot),
-    createRunner: (config) =>
+    createRunner: (config, mirror) =>
       createProcessRunner({
         ...config,
-        clone: createClone({ workRoot: config.workRoot }),
+        clone: createClone({
+          workRoot: config.workRoot,
+          ...(mirror !== undefined && {
+            cloneSource: (repo: string, baseCommit: string) => mirrorPath(mirror, repo, baseCommit),
+            allowLocalSource: true,
+          }),
+        }),
         childEntry: fileURLToPath(new URL('./ablation-child-main.js', import.meta.url)),
       }),
     runBatch,
