@@ -179,9 +179,8 @@ refusals by arm and compare arms only on the tasks that ran in all of them;
 otherwise a one-task arm is marked down for tasks it was never given. The
 scoring preparation marks such a run `refused`, apart from `empty_patch`,
 counts the states by arm, and lists the instances refused in any arm
-(`refusedInstances` in its summary). It does not make the table: whoever does
-must leave those instances out of every arm's total, and give the count of
-refusals per arm beside the table. The list is what the run machine's file
+(`refusedInstances` in its summary). `nexus-eval-ablation-score-table` leaves
+those instances out of every arm's total and prints the refusals per arm beside the table. The list is what the run machine's file
 claims, not a measurement: a line is taken as a refusal only when it reads as
 the harness writes one, and a line forged to that shape cannot be told from a
 real one. A refusal rate that differs sharply between arms is a reason to work

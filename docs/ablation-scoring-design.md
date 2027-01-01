@@ -222,7 +222,11 @@ first run or a resumed one.
    hold test output that a patch controls: they come out as plain files, as in
    the runbook's step 8, and are read as text.
 8. **Join by instance id and arm**, on the laptop, to the records rebuilt in
-   step 1.
+   step 1. `nexus-eval-ablation-score-table` joins the verdicts to the state of
+   each run and counts, by rules fixed before any patch was scored: an instance
+   counts only when every arm was measured on it, and on those anything but
+   `resolved` counts against the arm, `error` included. It has been run on
+   made-up files only. It does not join the other fields of the records.
 
 ## What a score will and will not mean
 

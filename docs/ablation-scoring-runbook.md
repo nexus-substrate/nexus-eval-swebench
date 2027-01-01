@@ -6,7 +6,7 @@ project, and no patch has been scored. The tool's behaviour described here was
 read from its source at one commit and not tried. Several steps have no command
 of ours yet and are marked **not built**; until they are, this cannot be
 followed end to end. Read `docs/ablation-scoring-design.md` first: it gives the
-reasons, and this file only orders steps 3 to 7 of its plan.
+reasons, and this file only orders steps 3 to 8 of its plan.
 
 It takes over where `docs/ablation-vm-runbook.md` ends, after "Getting the
 results ready for scoring" has written `~/ablation/pilot-scoring/` on the laptop.
@@ -249,15 +249,44 @@ for a run that was never submitted.
 
 A task that was dropped at S6 but is marked `to_score` in `runs.jsonl` was not
 given to the tool, so it has no files: the reader gives it `error` with a
-fault and exits 3. Nothing writes `unusable_task` yet; note those tasks by hand.
+fault and exits 3. S9 reports such a task as `unusable_task` instead, because it
+is not in the file of usable ids.
 
 When the last arm is out, revert the scoring machine to `clean` once more.
 
+## S9. Join and count, on the laptop
+
+Write the ids whose reference fix passed in S6 into a file, one per line. Any
+other instance is unusable and is left out of every arm. Then give the command
+the verdicts of every arm that had a patch to score:
+
+```sh
+node ~/nexus-eval-swebench/dist/ablation-score-table-main.js \
+  --runs ~/ablation/pilot-scoring/runs.jsonl \
+  --verdicts ~/ablation/pilot-verdicts-full/verdicts.jsonl \
+  --verdicts ~/ablation/pilot-verdicts-minus-qa/verdicts.jsonl \
+  --usable ~/ablation/pilot-usable.txt --out ~/ablation/pilot-table
+```
+
+**It has been run on made-up files only.** The rules were fixed before any patch
+was scored:
+
+- An instance counts only when every arm was measured on it. One that is
+  unusable, or that is `refused`, `unscored` or `not_run` in any arm, is left
+  out of every arm and listed with the reason.
+- On an instance that counts, anything but `resolved` counts against the arm,
+  `error` included. A patch can cause an error, so leaving errors out would let
+  an arm drop its own failures; a fault of the scoring machine counts against
+  an arm too. Read the errors, printed beside each total, before the totals,
+  and score again after a fault of the machine.
+
+It prints, for each arm, how many were resolved, refused and in error and which
+stages were stubbed, and for every two arms how they did instance by instance.
+Exit 3 means at least one instance was left out.
+
 ## What this does not give you
 
-- **A table.** Nothing joins the verdicts to the runs that were not submitted
-  (`empty_patch`, `refused`, `unscored`, `not_run`), drops unusable tasks and
-  tasks refused in any arm from every arm, or compares arms. Not built.
+- **A conclusion.** The table counts. It gives no rate, no interval and no test.
 - **Proof that a resolved verdict is true.** Grading reads test output that the
   patch's own code can write. A patch that forges passing output cannot be
   told from one that passes.
