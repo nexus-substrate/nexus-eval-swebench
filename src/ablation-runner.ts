@@ -63,7 +63,7 @@ export interface RunInstanceInput {
   readonly now?: () => number;
 }
 
-const REPO = /^[\w.-]+\/[\w.-]+$/;
+const REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.{1,2}$)(?!-)[\w.-]{1,100}$/;
 const FULL_SHA = /^[0-9a-f]{40}$/;
 
 /** A malformed instance is a caller error. It fails before any checkout. */

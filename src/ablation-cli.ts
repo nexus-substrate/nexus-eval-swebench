@@ -13,7 +13,7 @@ import { parseArgs } from 'node:util';
 import { type BatchInput, type BatchSummary, PILOT_LIMIT, assertBatch } from './ablation-batch.js';
 import { assertCheckout } from './ablation-checkout.js';
 import type { ProcessConfig } from './ablation-process.js';
-import { ISOLATIONS, type Isolation, assertInstanceId } from './ablation-record.js';
+import { ISOLATIONS, type Isolation, TASK_FIELDS, assertInstanceId } from './ablation-record.js';
 import { ARM_IDS, type ArmId, isArmId } from './arms.js';
 import type { SweBenchInstance } from './types.js';
 
@@ -140,15 +140,7 @@ export function assertApart(plan: AblationPlan, realPath: (path: string) => stri
  * The only fields a row may have. Datasets name the fix, the tests and hints
  * in many ways, so everything not listed is refused.
  */
-const ALLOWED_FIELDS = new Set([
-  'instance_id',
-  'repo',
-  'base_commit',
-  'problem_statement',
-  'version',
-  'created_at',
-  'environment_setup_commit',
-]);
+const ALLOWED_FIELDS = new Set<string>(TASK_FIELDS);
 
 /** The longest delay a timer takes; a longer one would fire at once. */
 const MAX_TIMEOUT_MS = 2_147_483_647;
