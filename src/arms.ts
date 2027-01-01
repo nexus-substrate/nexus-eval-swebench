@@ -21,9 +21,9 @@
  * @module arms
  */
 
-import type { DevPipelineStages } from 'nexus-agents';
+import type { DevPipelineStages, PipelineTask } from 'nexus-agents';
 
-/** The arms this module can build. `minus-decompose` needs a design decision and is not here. */
+/** The arms a batch can run. The one-task arms further down are built here and not yet run by anything. */
 export const ARM_IDS = ['full', 'minus-research', 'minus-vote', 'minus-qa'] as const;
 export type ArmId = (typeof ARM_IDS)[number];
 
@@ -44,7 +44,7 @@ export function isArmId(value: string): value is ArmId {
   return (ARM_IDS as readonly string[]).includes(value);
 }
 
-type Stubs = Partial<Pick<DevPipelineStages, StubbedStage>>;
+type Stubs = Partial<Pick<DevPipelineStages, StubbedStage | 'plan' | 'decompose'>>;
 
 const STUBS: Readonly<Record<Exclude<ArmId, 'full'>, Stubs>> = {
   'minus-research': {
@@ -121,4 +121,176 @@ export function buildAblationArm(id: ArmId, real: DevPipelineStages, ack: typeof
     stages: withStubs(real, stubs),
     stubbed: Object.keys(stubs) as StubbedStage[],
   };
+}
+
+// ---------------------------------------------------------------------------
+// One-task arms. See docs/ablation-arms-design.md.
+//
+// These are built here and wired to nothing: no command accepts them, a record
+// cannot yet name their stubs or the paths they were given, and none has run.
+// ---------------------------------------------------------------------------
+
+/**
+ * Arms whose implement stage gets one task.
+ *
+ * - `minus-decompose`: the whole pipeline, with the approved plan handed over as one task.
+ * - `worker-verifier`: one implement call on the task text, then the real review.
+ * - `single-shot`: one implement call on the task text and nothing else. The floor.
+ */
+export const ONE_TASK_ARM_IDS = ['minus-decompose', 'worker-verifier', 'single-shot'] as const;
+export type OneTaskArmId = (typeof ONE_TASK_ARM_IDS)[number];
+export type OneTaskStubbedStage = StubbedStage | 'plan' | 'decompose';
+
+export function isOneTaskArmId(value: string): value is OneTaskArmId {
+  return (ONE_TASK_ARM_IDS as readonly string[]).includes(value);
+}
+
+const ONE_TASK_STUBBED: Readonly<Record<OneTaskArmId, readonly OneTaskStubbedStage[]>> = {
+  'minus-decompose': ['decompose'],
+  'worker-verifier': ['research', 'plan', 'vote', 'decompose'],
+  'single-shot': ['research', 'plan', 'vote', 'decompose', 'qaReview'],
+};
+
+/** The stages a one-task arm stubs, without building it. */
+export function oneTaskStubbedStagesOf(id: OneTaskArmId): readonly OneTaskStubbedStage[] {
+  return ONE_TASK_STUBBED[id];
+}
+
+export interface OneTaskArm {
+  readonly id: OneTaskArmId;
+  readonly stages: DevPipelineStages;
+  readonly stubbed: readonly OneTaskStubbedStage[];
+  /** The paths the one task may write. A record of a run must carry them. */
+  readonly writePaths: readonly string[];
+}
+
+/** The reviewer is shown a task's title and not its description, so the title carries this much of the text. */
+export const TASK_TITLE_CHARS = 200;
+/** The id of the one task. */
+export const ONE_TASK_ID = 'task-1';
+
+/** The most paths a one-task arm may be given. Every one of them goes into the implement stage's prompt. */
+export const MAX_WRITE_PATHS = 256;
+/** The longest name taken as a write path, in characters. */
+export const MAX_WRITE_NAME_CHARS = 255;
+
+/**
+ * A name taken as a write path. It must be one the pipeline's own check on a
+ * write path accepts, as one path part: the pipeline refuses a task outright
+ * for one path it does not accept. Left out beyond that, as this harness's own
+ * choice:
+ *
+ * - `.git` and any name that starts with it once case and trailing dots and
+ *   spaces are set aside (`.GIT`, `.git `, `.github`, `.gitmodules`), and a
+ *   short name of the form `git~1`: not the task's to write.
+ * - a name with a control, format or line-separator character, or longer than
+ *   the limit.
+ *
+ * The paths reach the implement stage as part of its prompt. Leaving a name
+ * out keeps it out of that prompt and out of the record; it is not a barrier.
+ */
+function isWritableName(name: string): boolean {
+  if (name.length === 0 || name.length > MAX_WRITE_NAME_CHARS) return false;
+  if (name === '.' || name === '..' || name.startsWith('~')) return false;
+  if (/[/\\:$]/u.test(name) || /[\p{C}\p{Zl}\p{Zp}]/u.test(name)) return false;
+  const folded = name.toLowerCase().replace(/[. ]+$/u, '');
+  return !folded.startsWith('.git') && !/^git~\d+$/u.test(folded);
+}
+
+/**
+ * The write paths of a one-task arm from the names at the top of a checkout:
+ * every name that is taken, in a fixed order. `leftOut` counts the names that
+ * were not, `.git` among them. The caller lists the names; this does not look
+ * at the checkout, so it cannot tell a link from a directory.
+ */
+export function writePathsOf(entries: readonly string[]): { paths: string[]; leftOut: number } {
+  const names = [...new Set(entries)];
+  const paths = names.filter(isWritableName).sort();
+  return { paths, leftOut: names.length - paths.length };
+}
+
+/** A one-task arm was asked for with no path its task may write. It cannot run. */
+export class NoWritePathError extends Error {
+  constructor() {
+    super('a one-task arm needs at least one path its task may write');
+    this.name = 'NoWritePathError';
+  }
+}
+
+/** A one-task arm was asked for with more paths than the limit. It is refused, not given a shorter list. */
+export class TooManyWritePathsError extends Error {
+  constructor() {
+    super(`a one-task arm takes at most ${String(MAX_WRITE_PATHS)} write paths`);
+    this.name = 'TooManyWritePathsError';
+  }
+}
+
+function titleOf(text: string): string {
+  // Control and format characters are dropped: the title is put into prompts and logs as it is.
+  // Cut by code points, so a cut never splits a two-unit character; it can still part a letter from its accent.
+  return [
+    ...text
+      .replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, ' ')
+      .replace(/\s+/gu, ' ')
+      .trim(),
+  ]
+    .slice(0, TASK_TITLE_CHARS)
+    .join('');
+}
+
+/** The one task: the text it is given, whole, and the paths it may write. Calls nothing. */
+function oneTask(text: string, writePaths: readonly string[]): PipelineTask {
+  return {
+    id: ONE_TASK_ID,
+    title: titleOf(text),
+    description: text,
+    assignedTo: 'coder',
+    status: 'pending',
+    writeTargets: { kind: 'workspace-relative', paths: [...writePaths] },
+  };
+}
+
+/**
+ * Build a one-task arm from the real stages. `writePaths` are the paths the one
+ * task may write, from {@link writePathsOf}; with none, the arm cannot run and
+ * this throws {@link NoWritePathError}.
+ *
+ * In `worker-verifier` and `single-shot` the plan stub returns the task text
+ * unchanged, so the one task's description is the text the pipeline was
+ * started with. In `minus-decompose` the plan is real and the one task's
+ * description is the approved plan.
+ */
+export function buildOneTaskArm(
+  id: OneTaskArmId,
+  real: DevPipelineStages,
+  ack: typeof MEASUREMENT_ONLY,
+  context: { readonly writePaths: readonly string[] },
+): OneTaskArm {
+  if (ack !== MEASUREMENT_ONLY) {
+    throw new Error('buildOneTaskArm is for measurement only; pass MEASUREMENT_ONLY to acknowledge');
+  }
+  if (!isOneTaskArmId(id)) throw new Error('not a one-task arm');
+  const writePaths = [...context.writePaths];
+  if (writePaths.length === 0) throw new NoWritePathError();
+  if (writePaths.length > MAX_WRITE_PATHS) throw new TooManyWritePathsError();
+  if (!writePaths.every(isWritableName) || new Set(writePaths).size !== writePaths.length) {
+    throw new Error('a write path is not one the pipeline accepts and this harness takes, or is given twice');
+  }
+  const all: Required<Stubs> = {
+    ...STUBS['minus-research'],
+    ...STUBS['minus-vote'],
+    ...STUBS['minus-qa'],
+    // No voteRecordId: no vote was held, so there is no record to point at.
+    vote: () =>
+      Promise.resolve({
+        kind: 'approved',
+        approvalPercentage: 0,
+        proposal: `STUBBED: no vote was held (ablation arm ${id})`,
+      }),
+    plan: (task) => Promise.resolve(task),
+    decompose: (plan) => Promise.resolve([oneTask(plan, writePaths)]),
+  } as Required<Stubs>;
+  const stubbed = ONE_TASK_STUBBED[id];
+  const stubs: Stubs = Object.fromEntries(stubbed.map((stage) => [stage, all[stage]]));
+  return { id, stages: withStubs(real, stubs), stubbed, writePaths };
 }

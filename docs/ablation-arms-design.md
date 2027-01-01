@@ -1,8 +1,12 @@
 # Three more ablation arms: a design note
 
 **Status: a plan, with two of its three open choices answered on 2027-01-01
-(see the end); the time limit is open. Nothing here is built and no model has
-been called, and nothing here authorises a run or a model call.** What this page says about the pipeline was read by review
+(see the end); the time limit is open. The three arms are built in
+`src/arms.ts` (`buildOneTaskArm`, `writePathsOf`) with tests on fake stages, and
+wired to nothing: no command accepts them, a record cannot yet name their stubs
+or the paths they were given, and the harness does not yet list a checkout's
+top-level names for them. None has run and no model has been called, and
+nothing here authorises a run or a model call.** What this page says about the pipeline was read by review
 agents in the nexus-agents source on its main branch on 2027-01-01, and in
 `src/arms.ts` and `src/ablation-runner.ts` here. Nothing was run to confirm it.
 
@@ -79,21 +83,29 @@ top-level directory passes and the rule can be built. A top-level entry whose
 name holds one of those characters would make the stage refuse the task; the
 stub has to leave such an entry out and the record has to say it did. The scope each arm was given goes into the record, so a reader can see
 that the floor arm had the wider one. The owner agreed to the first on
-2027-01-01, as "every top-level entry of the checkout"; leaving out an entry
-the path check would refuse is the agent's addition.
+2027-01-01, as "every top-level entry of the checkout". The agent has added
+exceptions, which are its own and not the owner's: an entry the path check
+would refuse; `.git` and any name that starts with it however it is spelled
+(`.github`, `.gitmodules` and `.gitignore` among them); a name with a control or
+format character or longer than 255 characters. A checkout with more than 256
+names left is refused, not given a shorter list. The paths are given to the
+implement stage in its prompt; leaving a name out keeps it out of that prompt
+and out of the record, and is not a barrier.
 
 ## The arms, given an answer to that
 
 **`single-shot`.** Stubs: `research` (empty context, as `minus-research` does
 today), `plan`, `vote` (the stub of `minus-vote`), `decompose` and `qaReview`
 (the stub of `minus-qa`). The `plan` stub returns the task text unchanged. The
-`decompose` stub returns one task with a fixed id, a fixed title, the `coder`
-role, that text as its description and the write paths from the rule.
+`decompose` stub returns one task with a fixed id, the `coder` role, that text
+as its description, the start of that text as its title, and the write paths
+from the rule.
 
 **`worker-verifier`.** The same, with the real `qaReview`. Because the reviewer
 sees the title and not the description, a fixed title would leave it judging the
-work against nothing. The title has to carry the start of the task text, cut at
-a fixed length, and the note of that goes in the record. In `full` the reviewer
+work against nothing. So in all three arms the title carries the start of the
+task text: its first 200 characters, with control and format characters dropped
+and runs of space made one. In `full` the reviewer
 sees a title a model wrote for a sub-task, so the two reviewers are not judging
 the same thing; this cannot be removed, only stated.
 
@@ -182,7 +194,8 @@ The agent asked for three decisions and gave a recommendation for two. The
 owner wrote "I agree with your recommendation".
 
 1. **What a one-task arm may write:** every top-level entry of the checkout.
-   Agreed. (Leaving out an entry the path check refuses is the agent's addition.)
+   Agreed. (The exceptions listed under "What a one-task arm may write" are the
+   agent's additions.)
 2. **Which arms the larger run carries:** `full`, `worker-verifier` and
    `single-shot` first. Agreed. The agent had added, in an earlier message, that
    the one-stage arms come only if `full` beats `worker-verifier`; it reads the
