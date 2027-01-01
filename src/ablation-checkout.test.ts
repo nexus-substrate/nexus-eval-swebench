@@ -108,7 +108,11 @@ describe('createCheckout', () => {
     // The commit before the base is not needed either; only the base tree is.
     expect(() => git(directory, 'cat-file', '-e', `${first}^{commit}`)).toThrow();
     expect(git(directory, 'tag', '--list')).toBe('');
-    expect(git(directory, 'branch', '--all', '--list')).not.toMatch(/main|remotes/);
+    expect(git(directory, 'for-each-ref')).toBe('');
+    expect(existsSync(join(directory, '.git', 'hooks'))).toBe(false);
+    expect(existsSync(join(directory, '.git', 'FETCH_HEAD'))).toBe(false);
+    expect(existsSync(join(directory, '.git', 'logs'))).toBe(false);
+    expect(git(directory, 'status', '--porcelain')).toBe('');
     expect(git(directory, 'remote')).toBe('');
   });
 
