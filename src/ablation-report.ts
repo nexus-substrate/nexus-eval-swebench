@@ -172,19 +172,35 @@ function verdictFromLog(log: string, instanceId: string, timeoutSeconds: number)
   return { instanceId, verdict: 'error' };
 }
 
+/** What reading one task gave: its verdict, and a fault when its files did not add up. */
+export interface TaskRead {
+  readonly verdict: TaskVerdict;
+  readonly fault?: TaskFault;
+}
+
+/** A scoring run whose summary has been read, ready to take its tasks one at a time. */
+export interface OpenScoringRun {
+  /** Ids the summary lists that were not submitted. A run of the reference fix lists the whole split. */
+  readonly otherIdsInSummary: number;
+  /** The verdict of one submitted task from its files. */
+  readonly readTask: (instanceId: string, files: TaskFiles) => TaskRead;
+}
+
+const OUTCOMES = ['resolved_ids', 'unresolved_ids', 'error_ids', 'empty_patch_ids'] as const;
+
 /**
- * Gives each submitted patch a verdict.
+ * Reads the summary of a run. Throws when it cannot be used: that is a scoring
+ * step that failed, not a run in which nothing was resolved.
  *
- * Throws when the summary cannot be used: that is a scoring step that failed,
- * not a run in which nothing was resolved. A task whose report, log and place
- * in the summary do not fit together gets `error` and one fault, never
- * `unresolved`.
+ * Tasks are then read one at a time, so a caller need not hold every task's
+ * files at once.
  */
-export function readScoringRun(input: ScoringRunInput): ScoringRun {
+export function openScoringRun(input: Omit<ScoringRunInput, 'tasks'>): OpenScoringRun {
   if (input.submitted.length === 0) throw new Error('a scoring run needs at least one submitted instance');
   for (const id of input.submitted) assertInstanceId(id);
-  if (new Set(input.submitted).size !== input.submitted.length)
+  if (new Set(input.submitted).size !== input.submitted.length) {
     throw new Error('an instance is submitted twice');
+  }
   if (!Number.isSafeInteger(input.timeoutSeconds) || input.timeoutSeconds <= 0) {
     throw new Error('the time limit must be a whole number of seconds');
   }
@@ -193,42 +209,54 @@ export function readScoringRun(input: ScoringRunInput): ScoringRun {
   const others = new Set<string>();
   for (const name of ID_LISTS) for (const id of summary[name]) if (!submitted.has(id)) others.add(id);
 
-  const verdicts: TaskVerdict[] = [];
-  const faults: TaskFault[] = [];
-  const OUTCOMES = ['resolved_ids', 'unresolved_ids', 'error_ids', 'empty_patch_ids'] as const;
-  for (const instanceId of input.submitted) {
-    const fault = (reason: string): void => {
-      faults.push({ instanceId, reason });
-      verdicts.push({ instanceId, verdict: 'error' });
-    };
+  const readTask = (instanceId: string, files: TaskFiles): TaskRead => {
+    if (!submitted.has(instanceId)) throw new Error('a task that was not submitted cannot be read');
+    const fault = (reason: string): TaskRead => ({
+      verdict: { instanceId, verdict: 'error' },
+      fault: { instanceId, reason },
+    });
     // The one outcome the summary gives the task, when it gives exactly one.
     const listed = OUTCOMES.filter((name) => summary[name].has(instanceId));
     const outcome = listed.length === 1 ? listed[0] : undefined;
     const completed = summary.completed_ids.has(instanceId);
-    const files = input.tasks.get(instanceId) ?? {};
-    if (listed.includes('empty_patch_ids')) {
-      fault('the summary lists the patch as empty');
-    } else if (files.report !== undefined) {
+    if (listed.includes('empty_patch_ids')) return fault('the summary lists the patch as empty');
+    if (files.report !== undefined) {
       const graded = gradedOf(files.report, instanceId);
-      if (graded === undefined) {
-        fault('the task report is not in the form the tool writes');
-      } else if (!completed || outcome !== (graded.resolved ? 'resolved_ids' : 'unresolved_ids')) {
-        fault('the task report and the summary disagree');
-      } else if (graded.resolved) {
-        verdicts.push({ instanceId, verdict: 'resolved' });
-      } else if (graded.gradable) {
-        verdicts.push({ instanceId, verdict: 'unresolved' });
-      } else {
-        // The tests ran and the tool could not grade what they printed: not a failed test.
-        verdicts.push({ instanceId, verdict: 'error', ungradable: true });
+      if (graded === undefined) return fault('the task report is not in the form the tool writes');
+      if (!completed || outcome !== (graded.resolved ? 'resolved_ids' : 'unresolved_ids')) {
+        return fault('the task report and the summary disagree');
       }
-    } else if (files.log !== undefined) {
-      if (outcome !== 'error_ids' || completed)
-        fault('the task has no report and the summary does not list it as an error');
-      else verdicts.push(verdictFromLog(files.log, instanceId, input.timeoutSeconds));
-    } else {
-      fault('the tool left no files for the task');
+      if (graded.resolved) return { verdict: { instanceId, verdict: 'resolved' } };
+      if (graded.gradable) return { verdict: { instanceId, verdict: 'unresolved' } };
+      // The tests ran and the tool could not grade what they printed: not a failed test.
+      return { verdict: { instanceId, verdict: 'error', ungradable: true } };
     }
+    if (files.log !== undefined) {
+      if (outcome !== 'error_ids' || completed) {
+        return fault('the task has no report and the summary does not list it as an error');
+      }
+      return { verdict: verdictFromLog(files.log, instanceId, input.timeoutSeconds) };
+    }
+    return fault('the tool left no files for the task');
+  };
+  return { otherIdsInSummary: others.size, readTask };
+}
+
+/**
+ * Gives each submitted patch a verdict.
+ *
+ * Throws when the summary cannot be used. A task whose report, log and place
+ * in the summary do not fit together gets `error` and one fault, never
+ * `unresolved`.
+ */
+export function readScoringRun(input: ScoringRunInput): ScoringRun {
+  const run = openScoringRun(input);
+  const verdicts: TaskVerdict[] = [];
+  const faults: TaskFault[] = [];
+  for (const instanceId of input.submitted) {
+    const read = run.readTask(instanceId, input.tasks.get(instanceId) ?? {});
+    verdicts.push(read.verdict);
+    if (read.fault !== undefined) faults.push(read.fault);
   }
-  return { verdicts, faults, otherIdsInSummary: others.size };
+  return { verdicts, faults, otherIdsInSummary: run.otherIdsInSummary };
 }

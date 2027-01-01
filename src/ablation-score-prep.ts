@@ -121,7 +121,7 @@ function parseArgs(args: readonly string[]): Plan {
  * So the results and the parent of the output must exist, and the output is
  * named by its last part under its real parent.
  */
-function assertApart(results: string, out: string, realPath: (path: string) => string): void {
+export function assertApart(results: string, out: string, realPath: (path: string) => string): void {
   const name = basename(out);
   if (name === '' || name === '.' || name === '..') throw new Error('--out must name a new directory');
   const a = realPath(results);
