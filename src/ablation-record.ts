@@ -77,7 +77,7 @@ export const ERROR_STAGES = ['none', 'prepare', 'pipeline', 'timeout', 'refused'
 export type ErrorStage = (typeof ERROR_STAGES)[number];
 
 /** How the process that ran the pipeline was kept away from the operator's logins. */
-export const ISOLATIONS = ['container', 'dedicated-user', 'login-exposure-accepted'] as const;
+export const ISOLATIONS = ['container', 'vm', 'dedicated-user', 'login-exposure-accepted'] as const;
 export type Isolation = (typeof ISOLATIONS)[number];
 
 export type TaskCounts = Readonly<Record<DevPipelineResult['tasks'][number]['status'], number>>;

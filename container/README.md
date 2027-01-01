@@ -49,8 +49,9 @@ that happens in practice is not known.
 and refuses those flags from the caller. After the run it fails if the results
 hold anything but plain files.
 
-The harness refuses a home directory that holds `.ssh`, `.config/gh`,
-`.git-credentials`, `.netrc`, `.npmrc` or `.aws`.
+The harness refuses a home directory that holds push access or other logins,
+such as `.ssh`, `.config/gh`, `.npmrc`, `.aws`, `.kube`, `.docker/config.json`
+or `.gnupg`. It also refuses to start while an SSH agent is reachable.
 
 ## Steps
 
