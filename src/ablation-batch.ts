@@ -25,8 +25,9 @@
  * Nothing here calls a model. The function that runs one instance is passed in.
  */
 
-import { appendFile, mkdir, open, readFile, rename, rm, truncate, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { constants } from 'node:fs';
+import { type FileHandle, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 
 import {
   type AblationOutcome,
@@ -100,6 +101,27 @@ export function assertBatch(input: Omit<BatchInput, 'runOne' | 'outDir'>): strin
   return approvedBy === '' ? null : approvedBy;
 }
 
+/**
+ * Opens a file of the output directory, which must be a plain file: a link or
+ * anything else found under one of the batch's names is refused, never followed.
+ */
+async function openPlain(file: string, flags: number): Promise<FileHandle> {
+  let handle: FileHandle;
+  try {
+    handle = await open(file, flags | constants.O_NOFOLLOW, FILE_MODE);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw new Error(`${basename(file)} in the output directory is not a plain file`, { cause: error });
+    }
+    throw error;
+  }
+  if (!(await handle.stat()).isFile()) {
+    await handle.close();
+    throw new Error(`${basename(file)} in the output directory is not a plain file`);
+  }
+  return handle;
+}
+
 const key = (instanceId: string, arm: string): string => `${arm}\u0000${instanceId}`;
 
 function isOutcome(value: unknown): value is AblationOutcome {
@@ -123,17 +145,23 @@ function isOutcome(value: unknown): value is AblationOutcome {
  * an outcome of this batch, or that repeats a run, is a fault.
  */
 async function readOutcomes(file: string, wanted: ReadonlySet<string>): Promise<AblationOutcome[]> {
-  let text: string;
+  let handle: FileHandle;
   try {
-    text = await readFile(file, 'utf8');
+    handle = await openPlain(file, constants.O_RDWR);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
   }
-  if (text !== '' && !text.endsWith('\n')) {
-    const whole = text.slice(0, text.lastIndexOf('\n') + 1);
-    await truncate(file, Buffer.byteLength(whole, 'utf8'));
-    text = whole;
+  let text: string;
+  try {
+    text = await handle.readFile('utf8');
+    if (text !== '' && !text.endsWith('\n')) {
+      const whole = text.slice(0, text.lastIndexOf('\n') + 1);
+      await handle.truncate(Buffer.byteLength(whole, 'utf8'));
+      text = whole;
+    }
+  } finally {
+    await handle.close();
   }
   const outcomes: AblationOutcome[] = [];
   const seen = new Set<string>();
@@ -166,7 +194,12 @@ async function writeOrCheckManifest(file: string, manifest: Manifest): Promise<v
   }
   let existing: Partial<Manifest>;
   try {
-    existing = JSON.parse(await readFile(file, 'utf8')) as Partial<Manifest>;
+    const handle = await openPlain(file, constants.O_RDONLY);
+    try {
+      existing = JSON.parse(await handle.readFile('utf8')) as Partial<Manifest>;
+    } finally {
+      await handle.close();
+    }
   } catch (error) {
     throw new Error('manifest.json in the output directory cannot be read', { cause: error });
   }
@@ -180,7 +213,9 @@ async function writeOrCheckManifest(file: string, manifest: Manifest): Promise<v
 
 async function writeWhole(file: string, text: string): Promise<void> {
   const temp = `${file}.tmp`;
-  await writeFile(temp, text, { mode: FILE_MODE });
+  // Made anew each time, so whatever was left under the temporary name is never written through.
+  await rm(temp, { force: true, recursive: true });
+  await writeFile(temp, text, { flag: 'wx', mode: FILE_MODE });
   await rename(temp, file);
 }
 
@@ -262,7 +297,15 @@ export async function runBatch(input: BatchInput): Promise<BatchSummary> {
             throw new Error('a run returned an outcome for another instance or arm');
           }
           // One whole line per run: a crash leaves either the line or nothing that resume keeps.
-          await appendFile(outcomesFile, `${JSON.stringify(outcome)}\n`, { mode: FILE_MODE });
+          const appending = await openPlain(
+            outcomesFile,
+            constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT,
+          );
+          try {
+            await appending.writeFile(`${JSON.stringify(outcome)}\n`);
+          } finally {
+            await appending.close();
+          }
           outcomes.push(outcome);
           ran += 1;
         }

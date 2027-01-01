@@ -1,4 +1,13 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -159,6 +168,71 @@ describe('runBatch', () => {
     writeFileSync(file, readFileSync(file, 'utf8').repeat(2));
     await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
       /line 2 repeats a run/,
+    );
+  });
+
+  describe('with something that is not a plain file under one of its names', () => {
+    let outside: string;
+
+    beforeEach(() => {
+      mkdirSync(outDir, { recursive: true });
+      outside = join(outDir, '..', 'outside.txt');
+      writeFileSync(outside, 'untouched\n');
+    });
+
+    it('refuses a link at the outcomes file and writes nothing through it', async () => {
+      symlinkSync(outside, join(outDir, 'outcomes.jsonl'));
+      const runOne = fakeRun();
+      await expect(runBatch({ instances: [A], arms: ['full'], runOne, outDir })).rejects.toThrow(
+        /outcomes\.jsonl in the output directory is not a plain file/,
+      );
+      expect(runOne).not.toHaveBeenCalled();
+      expect(readFileSync(outside, 'utf8')).toBe('untouched\n');
+    });
+
+    it('refuses a link that appears at the outcomes file during a run', async () => {
+      const runOne = vi.fn<RunOne>(async (input) => {
+        symlinkSync(outside, join(outDir, 'outcomes.jsonl'));
+        return fakeRun()(input);
+      });
+      await expect(runBatch({ instances: [A], arms: ['full'], runOne, outDir })).rejects.toThrow(
+        /not a plain file/,
+      );
+      expect(readFileSync(outside, 'utf8')).toBe('untouched\n');
+    });
+
+    it('refuses a directory at the outcomes file', async () => {
+      mkdirSync(join(outDir, 'outcomes.jsonl'));
+      await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow();
+    });
+
+    it('refuses a link at the manifest', async () => {
+      writeFileSync(outside, JSON.stringify({ instances: ['a__a-1'], arms: ['full'], approvedBy: null }));
+      symlinkSync(outside, join(outDir, 'manifest.json'));
+      await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
+        /manifest\.json in the output directory cannot be read/,
+      );
+    });
+
+    it.each(['records.jsonl.tmp', 'predictions-full.jsonl.tmp'])(
+      'replaces a link left at %s and leaves its target alone',
+      async (name) => {
+        symlinkSync(outside, join(outDir, name));
+        await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+        expect(readFileSync(outside, 'utf8')).toBe('untouched\n');
+        expect(existsSync(join(outDir, name))).toBe(false);
+        expect(lstatSync(join(outDir, name.replace('.tmp', ''))).isFile()).toBe(true);
+      },
+    );
+
+    it.each(['records.jsonl', 'predictions-full.jsonl'])(
+      'replaces a link at %s with a file and leaves its target alone',
+      async (name) => {
+        symlinkSync(outside, join(outDir, name));
+        await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+        expect(readFileSync(outside, 'utf8')).toBe('untouched\n');
+        expect(lstatSync(join(outDir, name)).isFile()).toBe(true);
+      },
     );
   });
 
