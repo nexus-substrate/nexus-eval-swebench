@@ -55,8 +55,16 @@ export const MAX_PATCH_BYTES = 1024 * 1024;
  * - `none`: the run returned no capture (for example the plan was never approved).
  * - `error`: the pipeline threw and returned nothing.
  */
-export type PatchStatus =
-  'changes' | 'no_changes' | 'tampered' | 'oversize' | 'base_mismatch' | 'none' | 'error';
+export const PATCH_STATUSES = [
+  'changes',
+  'no_changes',
+  'tampered',
+  'oversize',
+  'base_mismatch',
+  'none',
+  'error',
+] as const;
+export type PatchStatus = (typeof PATCH_STATUSES)[number];
 
 /**
  * - `approved`: a real panel approved the plan in this run.
@@ -313,7 +321,8 @@ export function buildErroredOutcome(
 // JSON allows these raw, but some line readers split on them.
 const LINE_BREAKERS = /[\u0085\u2028\u2029]/g;
 
-function jsonLine(value: unknown): string {
+/** One JSON value on one line, with the characters some line readers split on escaped. */
+export function jsonLine(value: unknown): string {
   const json = JSON.stringify(value).replace(
     LINE_BREAKERS,
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
