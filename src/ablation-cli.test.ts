@@ -170,6 +170,15 @@ describe('parseAblationArgs', () => {
     expect(asked).toEqual([resolve('in.jsonl')]);
   });
 
+  it('takes the one-task arms by name', () => {
+    const plan = parse([
+      ...ARGS.slice(0, 3),
+      'full,single-shot,worker-verifier,minus-decompose',
+      ...ARGS.slice(4),
+    ]);
+    expect(plan).toMatchObject({ arms: ['full', 'single-shot', 'worker-verifier', 'minus-decompose'] });
+  });
+
   it('returns help when asked', () => {
     expect(parse(['--help'])).toBe('help');
   });
@@ -199,7 +208,7 @@ describe('runAblationCli', () => {
     expect(await runAblationCli(ARGS, d)).toBe(0);
     expect(seen.batches).toEqual([]);
     expect(seen.output).toContain('runs: 4, each one calls models');
-    expect(seen.output).toContain('voters: seven');
+    expect(seen.output).toContain('voters, in the arms that hold a vote: seven');
     expect(seen.output).toContain('approved by: nobody (pilot size)');
     expect(seen.output).toContain('Nothing was run');
   });
@@ -359,7 +368,7 @@ describe('runAblationCli', () => {
   it('says three voters for a quick run', async () => {
     const { deps: d, seen } = deps();
     await runAblationCli([...ARGS, '--quick'], d);
-    expect(seen.output).toContain('voters: three');
+    expect(seen.output).toContain('voters, in the arms that hold a vote: three');
   });
 
   it.each([

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { SCORE_READ_HELP, runScoreReadCli } from './ablation-score-read.js';
+import { ONE_TASK_ARM_IDS } from './arms.js';
 import type { ScoreReadDeps } from './ablation-score-read.js';
 
 const TS = '2027-01-01 12:00:00,123';
@@ -247,6 +248,21 @@ describe('runScoreReadCli', () => {
     ]);
   });
 
+  it.each(ONE_TASK_ARM_IDS)('reads the verdicts of the one-task arm %s', async (arm) => {
+    const model = `nexus-agents+${arm}`;
+    const dir = `${RUN}/logs/run_evaluation/r1/${model}/a__a-1`;
+    const w = world({
+      '/lap/runs.jsonl': RUNS + runsLine('a__a-1', arm, 'to_score') + runsLine('b__b-2', arm, 'refused'),
+      [`${RUN}/${model}.r1.json`]: summary({ error_ids: [], submitted_ids: ['a__a-1'] }),
+      [`${dir}/report.json`]: report('a__a-1', true),
+    });
+    expect(await runScoreReadCli(swap('--arm', arm), w.deps)).toBe(0);
+    // The refused run was never submitted, so it has no verdict here.
+    expect(lines(w.written.get('/lap/verdicts/verdicts.jsonl'))).toEqual([
+      { arm, instanceId: 'a__a-1', verdict: 'resolved' },
+    ]);
+  });
+
   it('holds a timeout to the limit it was told the run had', async () => {
     const timedOut = `${APPLIED}${TS} - ERROR - Error in evaluating model for b__b-2: b__b-2: Test timed out after 1800 seconds.\n`;
     const files = { ...goodFiles(), [`${TASKS}/b__b-2/run_instance.log`]: timedOut };
@@ -299,7 +315,11 @@ describe('runScoreReadCli', () => {
     const w = world();
     await expect(runScoreReadCli(swap('--run-id', '../r'), w.deps)).rejects.toThrow(/--run-id/);
     await expect(runScoreReadCli(swap('--run-id', '.r'), w.deps)).rejects.toThrow(/--run-id/);
-    await expect(runScoreReadCli(swap('--arm', 'single-shot'), w.deps)).rejects.toThrow(/arm/);
+    await expect(runScoreReadCli(swap('--arm', 'minus-all'), w.deps)).rejects.toThrow(/not known/);
+    // A one-task arm is a known arm: it gets as far as the runs file, which here names no run of it.
+    await expect(runScoreReadCli(swap('--arm', 'single-shot'), w.deps)).rejects.toThrow(
+      /marks no run of this arm/,
+    );
     for (const bad of ['0', '-1', '1.5', '1e3', '18000000000']) {
       await expect(runScoreReadCli(swap('--timeout', bad), w.deps), bad).rejects.toThrow(
         /--timeout|needs a value/,

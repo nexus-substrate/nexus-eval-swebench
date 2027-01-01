@@ -15,7 +15,7 @@ import { assertCheckout } from './ablation-checkout.js';
 import { mirrorPath } from './ablation-mirror.js';
 import type { ProcessConfig } from './ablation-process.js';
 import { ISOLATIONS, type Isolation, TASK_FIELDS, assertInstanceId } from './ablation-record.js';
-import { ARM_IDS, type ArmId, isArmId } from './arms.js';
+import { ALL_ARM_IDS, type AnyArmId, isAnyArmId } from './arms.js';
 import type { SweBenchInstance } from './types.js';
 
 /** The file whoever sets up a virtual machine for runs makes in it, as root. */
@@ -30,7 +30,7 @@ Required:
   --instances <file>      JSON lines; each line has instance_id, repo, base_commit, problem_statement.
                           A line with any other field but version, created_at and
                           environment_setup_commit is refused: strip the fix, tests and hints first.
-  --arms <list>           Comma-separated: ${ARM_IDS.join(', ')}.
+  --arms <list>           Comma-separated: ${ALL_ARM_IDS.join(', ')}.
   --out <dir>             Output directory (outcomes, records, predictions, manifest).
   --work-root <dir>       Scratch directory for checkouts. Must not be inside a repository.
   --isolation <kind>      ${ISOLATIONS.join(' | ')}.
@@ -60,7 +60,7 @@ export interface AblationPlan {
   /** The instances file, as a full path. */
   readonly instancesFile: string;
   readonly instances: readonly SweBenchInstance[];
-  readonly arms: readonly ArmId[];
+  readonly arms: readonly AnyArmId[];
   readonly outDir: string;
   readonly workRoot: string;
   readonly isolation: Isolation;
@@ -265,11 +265,12 @@ function required(value: string | undefined, flag: string): string {
   return value;
 }
 
-function parseArms(value: string | undefined): ArmId[] {
+function parseArms(value: string | undefined): AnyArmId[] {
   const names = list(required(value, '--arms'));
-  const arms: ArmId[] = [];
+  const arms: AnyArmId[] = [];
   for (const name of names) {
-    if (!isArmId(name)) throw new Error(`unknown arm ${JSON.stringify(name)}; known: ${ARM_IDS.join(', ')}`);
+    if (!isAnyArmId(name))
+      throw new Error(`unknown arm ${JSON.stringify(name)}; known: ${ALL_ARM_IDS.join(', ')}`);
     if (arms.includes(name)) throw new Error(`arm ${name} is listed twice`);
     arms.push(name);
   }
@@ -353,7 +354,7 @@ function describe(plan: AblationPlan): string {
     `home: ${plan.home ?? 'a fresh empty directory per run'}`,
     `repositories from: ${plan.mirror ?? 'GitHub'}`,
     `CLI slots switched off: ${plan.disabledClis.length > 0 ? plan.disabledClis.join(', ') : 'none'}`,
-    `voters: ${plan.quick ? 'three' : 'seven'}`,
+    `voters, in the arms that hold a vote: ${plan.quick ? 'three' : 'seven'}`,
     `approved by: ${plan.approvedBy ?? 'nobody (pilot size)'}`,
     `output: ${plan.outDir}`,
     '',

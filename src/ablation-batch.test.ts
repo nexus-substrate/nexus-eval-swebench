@@ -18,7 +18,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { PILOT_LIMIT, type RunOne, runBatch } from './ablation-batch.js';
 import { buildErroredOutcome } from './ablation-record.js';
-import type { ArmId } from './arms.js';
+import { ONE_TASK_ARM_IDS } from './arms.js';
+import type { AnyArmId as ArmId } from './arms.js';
 import type { SweBenchInstance } from './types.js';
 
 function instance(id: string): SweBenchInstance {
@@ -64,6 +65,16 @@ describe('runBatch', () => {
 
   afterEach(() => {
     rmSync(join(outDir, '..'), { recursive: true, force: true });
+  });
+
+  it.each(ONE_TASK_ARM_IDS)('runs the one-task arm %s beside the others, under its own name', async (arm) => {
+    const runOne = fakeRun();
+    const summary = await runBatch({ instances: [A], arms: ['full', arm], runOne, outDir });
+    expect(summary).toMatchObject({ ran: 2, skipped: 0 });
+    expect(runOne.mock.calls.map(([call]) => call.arm)).toEqual(['full', arm]);
+    expect(lines(join(outDir, `predictions-${arm}.jsonl`))).toMatchObject([
+      { instance_id: 'a__a-1', model_name_or_path: `nexus-agents+${arm}` },
+    ]);
   });
 
   it('runs every instance on every arm, arm by arm, and writes the files', async () => {

@@ -6,7 +6,8 @@ import { armModelName } from './ablation-record.js';
 import { SCORE_PREP_HELP, runScorePrepCli } from './ablation-score-prep.js';
 import { MAX_OUTCOMES_BYTES } from './ablation-scoring.js';
 import type { ScorePrepDeps } from './ablation-score-prep.js';
-import type { ArmId } from './arms.js';
+import { ONE_TASK_ARM_IDS } from './arms.js';
+import type { AnyArmId as ArmId } from './arms.js';
 
 const sha = (data: string): string => createHash('sha256').update(data).digest('hex');
 
@@ -129,11 +130,84 @@ describe('runScorePrepCli', () => {
     expect(summary).toEqual({
       outcomesSha256: sha(OUTCOMES),
       fingerprintChecked: true,
-      states: { to_score: 2, empty_patch: 1, unscored: 0, not_run: 1 },
+      states: { to_score: 2, empty_patch: 1, refused: 0, unscored: 0, not_run: 1 },
+      statesByArm: {
+        full: { to_score: 1, empty_patch: 1, refused: 0, unscored: 0, not_run: 0 },
+        'minus-qa': { to_score: 1, empty_patch: 0, refused: 0, unscored: 0, not_run: 1 },
+      },
+      refusedInstances: [],
       faultCount: 0,
       faults: [],
     });
-    expect(w.printed.join('')).toMatch(/to_score 2, empty_patch 1, unscored 0, not_run 1/);
+    expect(w.printed.join('')).toMatch(/to_score 2, empty_patch 1, refused 0, unscored 0, not_run 1/);
+    expect(w.printed.join('')).not.toMatch(/compare arms/);
+  });
+
+  it('counts refusals by arm and names the instances arms cannot be compared on', async () => {
+    const refusedLine = `${JSON.stringify({
+      prediction: { instance_id: 'b__b-2', model_name_or_path: armModelName('single-shot'), model_patch: '' },
+      record: {
+        instanceId: 'b__b-2',
+        arm: 'single-shot',
+        patchStatus: 'error',
+        patchBytes: 0,
+        planStatus: 'unmeasured',
+        errorStage: 'refused',
+        refusedFor: 'no_write_path',
+      },
+    })}\n`;
+    const outcomes =
+      outcome('a__a-1', 'full', 'd') +
+      outcome('b__b-2', 'full', 'd') +
+      outcome('a__a-1', 'single-shot', 'd') +
+      refusedLine;
+    const args = withSha(outcomes).map((arg) => (arg === 'full,minus-qa' ? 'full,single-shot' : arg));
+    expect(args).toContain('full,single-shot');
+    const w = world({ outcomes });
+    expect(await runScorePrepCli(args, w.deps)).toBe(0);
+    expect([...w.files.keys()]).toContain('/lap/scoring/predictions-single-shot.jsonl');
+    const summary = JSON.parse(w.files.get('/lap/scoring/summary.json') ?? '{}') as Record<string, unknown>;
+    expect(summary['statesByArm']).toEqual({
+      full: { to_score: 2, empty_patch: 0, refused: 0, unscored: 0, not_run: 0 },
+      'single-shot': { to_score: 1, empty_patch: 0, refused: 1, unscored: 0, not_run: 0 },
+    });
+    expect(summary['refusedInstances']).toEqual(['b__b-2']);
+    expect(w.printed.join('')).toMatch(/refused: full 0, single-shot 1\. 1 instance\(s\)/);
+  });
+
+  it('lists an instance refused in several arms once', async () => {
+    const refusedIn = (arm: ArmId): string =>
+      `${JSON.stringify({
+        prediction: { instance_id: 'b__b-2', model_name_or_path: armModelName(arm), model_patch: '' },
+        record: {
+          instanceId: 'b__b-2',
+          arm,
+          patchStatus: 'error',
+          patchBytes: 0,
+          planStatus: 'unmeasured',
+          errorStage: 'refused',
+          refusedFor: 'agent_settings',
+        },
+      })}\n`;
+    const outcomes =
+      outcome('a__a-1', 'full', 'd') +
+      outcome('a__a-1', 'minus-qa', 'd') +
+      refusedIn('full') +
+      refusedIn('minus-qa');
+    const w = world({ outcomes });
+    expect(await runScorePrepCli(withSha(outcomes), w.deps)).toBe(0);
+    const summary = JSON.parse(w.files.get('/lap/scoring/summary.json') ?? '{}') as Record<string, unknown>;
+    expect(summary['states']).toMatchObject({ refused: 2 });
+    expect(summary['refusedInstances']).toEqual(['b__b-2']);
+    expect(w.printed.join('')).toMatch(/refused: full 1, minus-qa 1\. 1 instance\(s\)/);
+  });
+
+  it.each(ONE_TASK_ARM_IDS)('takes the one-task arm %s', async (arm) => {
+    const outcomes = outcome('a__a-1', arm, 'd') + outcome('b__b-2', arm, 'd');
+    const args = withSha(outcomes).map((arg) => (arg === 'full,minus-qa' ? arm : arg));
+    const w = world({ outcomes });
+    expect(await runScorePrepCli(args, w.deps)).toBe(0);
+    expect([...w.files.keys()]).toContain(`/lap/scoring/predictions-${arm}.jsonl`);
   });
 
   it('returns 3 and still writes everything when a line is a fault or a run is unscored', async () => {
