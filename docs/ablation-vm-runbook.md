@@ -318,6 +318,33 @@ leaves the machine shut off; start it for the next batch.
 When the campaign is over, the owner revokes both sessions (step 4) and the
 snapshot is deleted.
 
+### Getting the results ready for scoring
+
+**Draft: this command has been run on made-up files only.** Nothing scores a
+patch yet; this step only sorts the runs and writes the files scoring will take.
+Run it on the laptop, from a build of this repository, with the task file made
+in step 1 (your own copy, not one from the results) and the fingerprint that
+`sha256sum` printed above.
+
+```sh
+node /path/to/harness/dist/ablation-score-prep-main.js \
+  --instances ~/ablation/pilot-pick/instances.jsonl --arms full,minus-qa \
+  --results "$dest/out/pilot" --out ~/ablation/pilot-scoring \
+  --expect-outcomes-sha256 <the value sha256sum printed>
+```
+
+It reads only `outcomes.jsonl`, and refuses to write into or around the results.
+It prints how many runs are `to_score`, `empty_patch`, `unscored` and `not_run`.
+Exit 0 means every line was used; exit 3 means the files were written but a
+line could not be used, a run is unscored, or no run has a line: read
+`summary.json` and `runs.jsonl` before going on. Exit 2 means it refused or
+failed; if it says the output is incomplete, remove that directory first.
+
+A matching fingerprint shows the file is the one `sha256sum` saw on the laptop.
+It does not show the file is what the harness wrote: the agents ran as the same
+user and could have changed it, and the line in `logs/pilot.out`, before it came
+out.
+
 ## What the pilot does not tell you
 
 - **Whether a patch is right.** Scoring needs each task's own test image and is
