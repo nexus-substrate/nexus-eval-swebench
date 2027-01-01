@@ -5,11 +5,12 @@
  *
  * THIS IS NOT ENOUGH TO RUN AN INSTANCE. The stage target binds only the
  * implement, review, quality gate and security scan stages to the checkout.
- * The plan, decompose and vote stages, and the memory the pipeline reads, use
- * the working directory and data directory of the process. A run must
- * therefore start one process per instance, with its working directory in the
- * checkout and its own data and temp directories outside it. That wrapper does
- * not exist yet, and no instance may be run without it.
+ * The research, plan, decompose and vote stages, and the memory the pipeline
+ * reads, use the working directory and data directory of the process. A run
+ * must therefore go through the process runner in `ablation-process.ts`, which
+ * starts one process per instance with its working directory in the checkout
+ * and its own home, data and temp directories outside it. `createCheckout`
+ * alone, in the caller's own process, does not isolate an instance.
  *
  * The repository is untrusted. Git runs without a shell, without the user's
  * or the system's git configuration, without credentials and without
