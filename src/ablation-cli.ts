@@ -354,7 +354,7 @@ function describe(plan: AblationPlan): string {
     `home: ${plan.home ?? 'a fresh empty directory per run'}`,
     `repositories from: ${plan.mirror ?? 'GitHub'}`,
     `CLI slots switched off: ${plan.disabledClis.length > 0 ? plan.disabledClis.join(', ') : 'none'}`,
-    `voters: ${plan.quick ? 'three' : 'seven'}`,
+    `voters, in the arms that hold a vote: ${plan.quick ? 'three' : 'seven'}`,
     `approved by: ${plan.approvedBy ?? 'nobody (pilot size)'}`,
     `output: ${plan.outDir}`,
     '',

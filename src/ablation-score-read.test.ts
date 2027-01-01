@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { SCORE_READ_HELP, runScoreReadCli } from './ablation-score-read.js';
+import { ONE_TASK_ARM_IDS } from './arms.js';
 import type { ScoreReadDeps } from './ablation-score-read.js';
 
 const TS = '2027-01-01 12:00:00,123';
@@ -244,6 +245,21 @@ describe('runScoreReadCli', () => {
     expect(await runScoreReadCli(swap('--arm', 'minus-qa'), w.deps)).toBe(0);
     expect(lines(w.written.get('/lap/verdicts/verdicts.jsonl'))).toEqual([
       { arm: 'minus-qa', instanceId: 'a__a-1', verdict: 'resolved' },
+    ]);
+  });
+
+  it.each(ONE_TASK_ARM_IDS)('reads the verdicts of the one-task arm %s', async (arm) => {
+    const model = `nexus-agents+${arm}`;
+    const dir = `${RUN}/logs/run_evaluation/r1/${model}/a__a-1`;
+    const w = world({
+      '/lap/runs.jsonl': RUNS + runsLine('a__a-1', arm, 'to_score') + runsLine('b__b-2', arm, 'refused'),
+      [`${RUN}/${model}.r1.json`]: summary({ error_ids: [], submitted_ids: ['a__a-1'] }),
+      [`${dir}/report.json`]: report('a__a-1', true),
+    });
+    expect(await runScoreReadCli(swap('--arm', arm), w.deps)).toBe(0);
+    // The refused run was never submitted, so it has no verdict here.
+    expect(lines(w.written.get('/lap/verdicts/verdicts.jsonl'))).toEqual([
+      { arm, instanceId: 'a__a-1', verdict: 'resolved' },
     ]);
   });
 
