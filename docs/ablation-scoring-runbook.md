@@ -49,27 +49,43 @@ container.
 
 ## S2. Install the tool at the pinned commit, in the machine
 
-Copy `scoring/evaluation-tool.lock` of this repository to the machine, then:
+The same user, `admin`, does everything in the machine from here to S8. It needs
+`git` and `python3.12-venv`, a directory of its own at `/srv/scoring`, and the
+right to use the container engine, which is the same as being root there. Copy
+`scoring/evaluation-tool.lock` of this repository to `/srv/scoring/`, then:
 
 ```sh
-git clone https://github.com/SWE-rebench/SWE-bench-fork /srv/scoring/swe-bench-fork
-git -C /srv/scoring/swe-bench-fork checkout --detach e4907b7a90eafaa1f0a6428fd04fe31cdd8b4284
-git -C /srv/scoring/swe-bench-fork rev-parse HEAD      # must print that commit
-python3.12 -m venv /srv/scoring/venv
-/srv/scoring/venv/bin/pip install --require-hashes --only-binary :all: --no-deps \
-  -r evaluation-tool.lock
-/srv/scoring/venv/bin/pip check                        # must find nothing broken
+(
+  set -e
+  commit=e4907b7a90eafaa1f0a6428fd04fe31cdd8b4284
+  cd /srv/scoring
+  git clone https://github.com/SWE-rebench/SWE-bench-fork swe-bench-fork
+  git -C swe-bench-fork checkout --detach "$commit"
+  test "$(git -C swe-bench-fork rev-parse HEAD)" = "$commit"
+  python3.12 -m venv venv
+  venv/bin/pip --version
+  venv/bin/pip install --require-hashes --only-binary :all: --no-deps -r evaluation-tool.lock
+  venv/bin/pip check
+)
 ```
 
+It stops at the first thing that fails. Write down the version of `pip` it
+prints: that one comes with the machine and is not locked.
+
 The lock names every package the tool needs, each at one version with the
-hashes of its files, and `pip` refuses anything else. It holds the versions that
-were current when the tool's commit was made, so known faults fixed since are
-still in them: one more reason for a machine with nothing on it. `scoring/lock.sh`
-makes it again. The `pip` lines have been tried on another machine; the tool has
-not been run with these packages.
+hashes of its files, and `pip` refuses anything else. The packages the tool uses
+by name are those that were current when its commit was made. Only packages with
+a published fault were taken to later versions, as of 2026-12-25. Two known
+faults are left, in `datasets` and `fsspec`, which cannot be moved without going
+to a new major version of `datasets`; both are in ways of loading data that a
+local rows file does not use. New faults will be published: `scoring/lock.sh`
+makes the lock and says how to look for them. The install has been tried on
+another machine; the tool has not been run with these packages.
 
 The tool itself is not installed, so nothing of it is built: S6 and S7 run it
-from its checkout.
+from its checkout. `-P` in those commands keeps Python from taking a file in the
+working directory for a module. The tool also reads a `.env` file when it finds
+one above its checkout: there must be none in `/srv/scoring` or `/srv`.
 
 ## S3. Make the rows file, on the laptop
 
@@ -203,7 +219,7 @@ A guard loaded by hand is gone after the laptop restarts. Check from inside the
 machine that an outbound connection is refused now, and again before every
 call in S6 and S7.
 
-Then shut the machine down and take a snapshot named `clean`: tool installed,
+Then shut the machine down and take a snapshot named `clean`: tool in place,
 images fetched, network closed, no rows file and no patch on it.
 
 ## S6. Prove the setup on the reference fix
@@ -212,7 +228,7 @@ Only now copy the pinned rows file from S4 to the machine. From a new, empty wor
 under a fixed path, `/srv/scoring/runs/<run id>`:
 
 ```sh
-PYTHONPATH=/srv/scoring/swe-bench-fork /srv/scoring/venv/bin/python -m swebench.harness.run_evaluation \
+PYTHONPATH=/srv/scoring/swe-bench-fork /srv/scoring/venv/bin/python -P -m swebench.harness.run_evaluation \
   --dataset_name /srv/scoring/rows.jsonl \
   --predictions_path gold \
   --instance_ids <id> <id> <id> \
@@ -277,7 +293,7 @@ machine. The patches in it are hostile text; score-prep checked the file's
 shape, not its patches. For each arm, from its own new working directory:
 
 ```sh
-PYTHONPATH=/srv/scoring/swe-bench-fork /srv/scoring/venv/bin/python -m swebench.harness.run_evaluation \
+PYTHONPATH=/srv/scoring/swe-bench-fork /srv/scoring/venv/bin/python -P -m swebench.harness.run_evaluation \
   --dataset_name /srv/scoring/rows.jsonl \
   --predictions_path /srv/scoring/predictions-<arm>.jsonl \
   --instance_ids <the ids in that file that passed S6> \
