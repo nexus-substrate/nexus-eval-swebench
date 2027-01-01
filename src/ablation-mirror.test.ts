@@ -1,5 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -126,21 +135,30 @@ describe('buildMirrorEntry', () => {
     await expect(clone({ instanceId: 'o__n-1', repo: 'o/n', baseCommit: second })).rejects.toThrow(
       /fetch failed/,
     );
+    expect(readdirSync(workRoot)).toEqual([]);
   });
 
-  it('keeps a repository that is already right', async () => {
-    await buildMirrorEntry({ repo: 'o/n', baseCommit: second }, config());
-    expect(
-      await buildMirrorEntry({ repo: 'o/n', baseCommit: second }, { mirror, source: () => '/nowhere' }),
-    ).toBe('kept');
-  });
-
-  it('rebuilds a directory that holds something else', async () => {
+  it('builds again from nothing, and never reads what was there', async () => {
     const path = mirrorPath(mirror, 'o/n', second);
     mkdirSync(path, { recursive: true });
     git(root, 'clone', '--quiet', '--bare', origin, path);
+    // A setting that would make git run a command if this repository were looked at.
+    git(path, 'config', 'core.fsmonitor', `touch ${join(root, 'ran')}`);
     expect(await buildMirrorEntry({ repo: 'o/n', baseCommit: second }, config())).toBe('built');
     expect(git(path, 'rev-list', '--all')).toBe(second);
+    expect(() => git(path, 'cat-file', '-e', `${third}^{commit}`)).toThrow();
+    expect(existsSync(join(root, 'ran'))).toBe(false);
+  });
+
+  it('refuses a link planted where a repository belongs', async () => {
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    mkdirSync(join(mirror, 'o'), { recursive: true });
+    symlinkSync(elsewhere, join(mirror, 'o', 'n'));
+    await expect(buildMirrorEntry({ repo: 'o/n', baseCommit: second }, config())).rejects.toThrow(
+      /holds a link where a repository belongs/,
+    );
+    expect(readdirSync(elsewhere)).toEqual([]);
   });
 
   it('leaves nothing behind when the commit cannot be fetched', async () => {
@@ -187,11 +205,27 @@ describe('runMirrorCli', () => {
   it('goes on after a failure and ends with exit code 1', async () => {
     const { deps: d, out } = deps({
       build: (entry) =>
-        entry.repo === 'o/n' ? Promise.reject(new Error('git fetch failed')) : Promise.resolve('kept'),
+        entry.repo === 'o/n' ? Promise.reject(new Error('git fetch failed')) : Promise.resolve('built'),
     });
     expect(await runMirrorCli(ARGS, d)).toBe(1);
     expect(out.join('')).toContain(`FAILED\to/n\t${SHA}\tgit fetch failed`);
     expect(out.join('')).toContain('1 of 2 ready');
+  });
+
+  it('reports a build that was cancelled under way as cancelled, and hands the signal on', async () => {
+    const stop = new AbortController();
+    const seen: (AbortSignal | undefined)[] = [];
+    const { deps: d, out } = deps({
+      signal: stop.signal,
+      build: (_entry, config) => {
+        seen.push(config.signal);
+        stop.abort();
+        return Promise.reject(new Error('git fetch was cancelled'));
+      },
+    });
+    expect(await runMirrorCli(ARGS, d)).toBe(130);
+    expect(seen).toEqual([stop.signal]);
+    expect(out.join('')).not.toContain('FAILED');
   });
 
   it('stops when cancelled', async () => {

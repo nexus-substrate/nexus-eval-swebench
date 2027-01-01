@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   WorkRootError,
+  localSourceArgs,
   assertOutsideRepository,
   createCheckout,
   createClone,
@@ -261,6 +262,19 @@ describe('createCheckout', () => {
     expect(childPid).toBeGreaterThan(0);
     expect(isRunning(childPid)).toBe(false);
     expect(readdirSync(workRoot)).toEqual([]);
+  });
+});
+
+describe('localSourceArgs', () => {
+  it('names a local source safe by its exact path, quoted', () => {
+    expect(localSourceArgs("/m/o'x/n.git", true)).toEqual([
+      "--upload-pack=git -c safe.directory='/m/o'\\''x/n.git' upload-pack",
+    ]);
+  });
+
+  it('adds nothing for an address, or when local sources are not allowed', () => {
+    expect(localSourceArgs('https://github.com/o/n.git', true)).toEqual([]);
+    expect(localSourceArgs('/m/o/n.git', false)).toEqual([]);
   });
 });
 

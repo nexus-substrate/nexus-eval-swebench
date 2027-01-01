@@ -5,6 +5,9 @@ import { readFileSync } from 'node:fs';
 
 import { buildMirrorEntry, runMirrorCli } from './ablation-mirror.js';
 
+// A reader that goes away, as in a pipe to `head`, must not end the build with an error.
+process.stdout.on('error', () => undefined);
+
 const stop = new AbortController();
 const onSignal = (): void => {
   stop.abort();

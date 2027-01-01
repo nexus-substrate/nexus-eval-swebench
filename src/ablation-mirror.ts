@@ -9,12 +9,11 @@
  * Building a mirror uses the network. Nothing here calls a model.
  */
 
-import { existsSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, realpath, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
-import { assertCheckout, gitEnv, githubSource, runGit } from './ablation-checkout.js';
+import { assertCheckout, gitEnv, githubSource, localSourceArgs, runGit } from './ablation-checkout.js';
 
 const GIT_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -67,7 +66,7 @@ export interface MirrorConfig {
   readonly signal?: AbortSignal;
 }
 
-export type MirrorResult = 'built' | 'kept';
+export type MirrorResult = 'built';
 
 /** True when the directory is a repository whose only commit is the base commit. */
 async function holdsOnlyBase(path: string, baseCommit: string, env: NodeJS.ProcessEnv): Promise<boolean> {
@@ -80,8 +79,9 @@ async function holdsOnlyBase(path: string, baseCommit: string, env: NodeJS.Proce
 }
 
 /**
- * Builds the repository of one task, or keeps one that is already right. A
- * directory that is there but is not exactly the base commit is rebuilt.
+ * Builds the repository of one task from nothing. Whatever is already at its
+ * place is removed unread: a repository someone else left there could hold the
+ * fix out of sight, or make git run commands when looked at.
  */
 export async function buildMirrorEntry(entry: MirrorEntry, config: MirrorConfig): Promise<MirrorResult> {
   const path = mirrorPath(config.mirror, entry.repo, entry.baseCommit);
@@ -89,12 +89,16 @@ export async function buildMirrorEntry(entry: MirrorEntry, config: MirrorConfig)
   const env = gitEnv({ ceiling: config.mirror, allowLocalSource: config.allowLocalSource === true });
   const git = (cwd: string, args: readonly string[]): Promise<string> =>
     runGit(cwd, args, env, timeout, config.signal);
+  const from = (config.source ?? githubSource)(entry.repo);
 
-  if (existsSync(path)) {
-    if (await holdsOnlyBase(path, entry.baseCommit, env)) return 'kept';
-    await rm(path, { recursive: true, force: true });
-  }
+  await rm(path, { recursive: true, force: true });
   await mkdir(dirname(path), { recursive: true });
+  // A link planted at the owner or the name would take the repository somewhere else.
+  await mkdir(config.mirror, { recursive: true });
+  const [owner = '', name = ''] = entry.repo.toLowerCase().split('/');
+  if ((await realpath(dirname(path))) !== join(await realpath(config.mirror), owner, name)) {
+    throw new Error('the mirror directory holds a link where a repository belongs');
+  }
   try {
     await git(dirname(path), ['init', '--quiet', '--bare', '--template=', '--', path]);
     await git(path, [
@@ -105,8 +109,9 @@ export async function buildMirrorEntry(entry: MirrorEntry, config: MirrorConfig)
       '--depth=1',
       '--no-tags',
       '--no-recurse-submodules',
+      ...localSourceArgs(from, config.allowLocalSource === true),
       '--',
-      (config.source ?? githubSource)(entry.repo),
+      from,
       entry.baseCommit,
     ]);
     // A name for the commit, so that it can be fetched from here by its hash.
@@ -129,7 +134,7 @@ Usage:
   nexus-eval-ablation-mirror --list <mirror.tsv> --out <dir>
 
   --list <file>   The list the task picker wrote: repository, a tab, base commit, one per line.
-  --out <dir>     The mirror directory. Repositories already right are kept.
+  --out <dir>     The mirror directory. Each repository is built from nothing, replacing what is there.
   --help
 
 This uses the network. Run it where GitHub can be reached, then carry the directory to where the runs happen.
@@ -158,9 +163,11 @@ export async function runMirrorCli(args: readonly string[], deps: MirrorCliDeps)
   if (values.out === undefined || values.out === '') throw new Error('--out is required');
   const mirror = resolve(values.out);
   const entries = parseMirrorList(deps.readFile(resolve(values.list)));
+  // Read afresh each time: the signal can fire while a repository is being built.
+  const cancelled = (): boolean => deps.signal?.aborted === true;
   let failed = 0;
   for (const entry of entries) {
-    if (deps.signal?.aborted === true) {
+    if (cancelled()) {
       deps.write('cancelled\n');
       return 130;
     }
@@ -171,6 +178,10 @@ export async function runMirrorCli(args: readonly string[], deps: MirrorCliDeps)
       });
       deps.write(`${result}\t${entry.repo}\t${entry.baseCommit}\n`);
     } catch (error) {
+      if (cancelled()) {
+        deps.write('cancelled\n');
+        return 130;
+      }
       failed += 1;
       deps.write(`FAILED\t${entry.repo}\t${entry.baseCommit}\t${(error as Error).message}\n`);
     }

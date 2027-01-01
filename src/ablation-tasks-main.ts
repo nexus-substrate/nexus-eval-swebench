@@ -5,6 +5,9 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 import { runTasksCli } from './ablation-tasks-cli.js';
 
+// A reader that goes away, as in a pipe to `head`, must not end with an error.
+process.stdout.on('error', () => undefined);
+
 try {
   process.exitCode = runTasksCli(process.argv.slice(2), {
     readFile: (path) => readFileSync(path, 'utf8'),

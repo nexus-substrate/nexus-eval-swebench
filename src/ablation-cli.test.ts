@@ -46,6 +46,7 @@ function deps(over: Partial<AblationCliDeps> = {}): { deps: AblationCliDeps; see
       realPath: (path) => path,
       assertHome: () => Promise.resolve(),
       assertWorkRoot: () => Promise.resolve(),
+      exists: () => true,
       createRunner: (config, mirror) => {
         seen.mirrors.push(mirror);
         seen.runnerConfigs.push(config);
@@ -253,6 +254,19 @@ describe('runAblationCli', () => {
     await runAblationCli([...ARGS, '--mirror', '/m'], d);
     expect(seen.mirrors).toEqual(['/m']);
     expect(seen.output).toContain('repositories from: /m');
+  });
+
+  it('refuses a mirror that lacks a task, in a dry run too', async () => {
+    const asked: string[] = [];
+    const { deps: d, seen } = deps({
+      exists: (path) => {
+        asked.push(path);
+        return !path.includes('owner/name/' + SHA) || asked.length > 1;
+      },
+    });
+    await expect(runAblationCli([...ARGS, '--mirror', '/m'], d)).rejects.toThrow(/--mirror lacks one-1$/);
+    expect(asked[0]).toBe(`/m/owner/name/${SHA}.git`);
+    expect(seen.output).toBe('');
   });
 
   it.each([

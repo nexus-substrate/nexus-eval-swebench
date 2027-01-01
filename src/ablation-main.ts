@@ -5,6 +5,7 @@
  * test; the logic it calls is tested in `ablation-cli.test.ts`.
  */
 
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { runBatch } from './ablation-batch.js';
@@ -17,6 +18,9 @@ import { assertHome, createProcessRunner } from './ablation-process.js';
 // its lock. The process runner stops its children on the same signal. A third
 // signal ends the process at once, and then the lock file in the output
 // directory stays behind.
+// A reader that goes away, as in a pipe to `head`, must not end the run with an error.
+process.stdout.on('error', () => undefined);
+
 const stop = new AbortController();
 let signals = 0;
 function onSignal(): void {
@@ -33,6 +37,7 @@ try {
     inContainer: () => inContainer(),
     realPath: realPathOf,
     assertHome,
+    exists: existsSync,
     assertWorkRoot: (workRoot) => assertOutsideRepository(workRoot),
     createRunner: (config, mirror) =>
       createProcessRunner({

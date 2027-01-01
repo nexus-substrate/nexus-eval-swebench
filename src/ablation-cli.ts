@@ -12,6 +12,7 @@ import { parseArgs } from 'node:util';
 
 import { type BatchInput, type BatchSummary, PILOT_LIMIT, assertBatch } from './ablation-batch.js';
 import { assertCheckout } from './ablation-checkout.js';
+import { mirrorPath } from './ablation-mirror.js';
 import type { ProcessConfig } from './ablation-process.js';
 import { ISOLATIONS, type Isolation, TASK_FIELDS, assertInstanceId } from './ablation-record.js';
 import { ARM_IDS, type ArmId, isArmId } from './arms.js';
@@ -77,6 +78,8 @@ export interface AblationCliDeps {
   readonly assertHome: (home: string, isolation: Isolation) => Promise<void>;
   /** Refuses a work root inside a repository. `assertOutsideRepository` in a real run. */
   readonly assertWorkRoot: (workRoot: string) => Promise<void>;
+  /** True when something is at the path. */
+  readonly exists: (path: string) => boolean;
   /** Builds the function that runs one instance under one arm. */
   readonly createRunner: (
     config: Omit<ProcessConfig, 'clone' | 'childEntry'>,
@@ -338,6 +341,15 @@ export async function runAblationCli(args: readonly string[], deps: AblationCliD
   };
   assertBatch(batch);
   assertApart(plan, deps.realPath);
+  const mirror = plan.mirror;
+  if (mirror !== undefined) {
+    const missing = plan.instances.filter(
+      (one) => !deps.exists(mirrorPath(mirror, one.repo, one.baseCommit)),
+    );
+    if (missing.length > 0) {
+      throw new Error(`--mirror lacks ${missing.map((one) => one.instanceId).join(', ')}`);
+    }
+  }
   await deps.assertWorkRoot(plan.workRoot);
   if (plan.home !== undefined) await deps.assertHome(plan.home, plan.isolation);
   const runOne = deps.createRunner(
