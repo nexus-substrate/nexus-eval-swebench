@@ -1,14 +1,18 @@
 # Scoring ablation patches: a design note
 
 **Status: a plan. Nothing here is built and no command on this page has been
-run.** Statements about other projects are marked with where they come from;
-those marked "not checked" were read on a web page on 2027-01-01 and not tried.
+run.** What this page says about this repository was checked against its code.
+What it says about the evaluation tool and the dataset was read on web pages on
+2027-01-01 and not tried. Every step of the plan that leans on that tool (what
+it names its directories, whether it can pull by digest, refuse to build, load
+the dataset offline, or limit a test run) is an intention until the tool's code
+has been read.
 
 ## The gap
 
-A batch writes `predictions-<arm>.jsonl`: one line per task with `instance_id`,
-`model_name_or_path` and `model_patch`. That is the shape the SWE-bench
-evaluation takes. Nothing in this repository runs that evaluation, so a run
+A batch writes `predictions-<arm>.jsonl`: one line per finished run with
+`instance_id`, `model_name_or_path` and `model_patch`. That is the shape the
+SWE-bench evaluation is documented to take (not checked against the fork). Nothing in this repository runs that evaluation, so a run
 records that a patch was produced, not that it is right. Until this is closed
 no arm can be compared with another on the one measure that matters.
 
@@ -54,21 +58,27 @@ So the scoring machine is a virtual machine made for this, with the network
 guard of the pilot runbook, no shared folder, no login, no key and nothing of
 the owner's. No agent session runs on it.
 
-**Files move one way:** agent machine, then the laptop, then the scoring
-machine. Nothing from scoring (reports, scores, dataset rows) enters the agent
-machine, on a first run or a resumed one.
+**Nothing from scoring reaches the agent machine.** Results go from the agent
+machine to the laptop and from there to the scoring machine; scores come back to
+the laptop only. No report, score or dataset row enters the agent machine, on a
+first run or a resumed one.
 
-1. **Bring the results out** as the runbook's step 8 does: plain files, with
-   the outcomes fingerprint checked. The fingerprint covers `outcomes.jsonl`
-   only, so the predictions given to scoring are rebuilt on the laptop from that
-   file, not taken from the `predictions-<arm>.jsonl` that came out beside it.
+1. **Bring the results out** as the runbook's step 8 does, as plain files. The
+   fingerprint covers `outcomes.jsonl` only, and the value it is compared with
+   comes out of the same machine in the same copy, so a match shows the files
+   agree with each other, not that nothing altered them. The predictions given
+   to scoring, and the records joined to at the end, are rebuilt on the laptop
+   from `outcomes.jsonl`, not taken from the files that came out beside it. No
+   command does that rebuild today; it is to be built.
 2. **Check the file's shape.** In this repository's own code, before any other
    tool reads it: the three fields and no others; an instance id from the
    batch's task list; a `model_name_or_path` that is exactly the name this
-   harness gives one of the batch's arms; a size limit. That name and the run id
-   become directory names in the evaluation, so both are matched exactly and
-   hold only letters, digits, dot, dash and underscore. A line that fails is
-   recorded as unscored with the reason; it is not dropped. This protects the
+   harness gives one of the batch's arms (`nexus-agents+<arm>`); a size limit.
+   If the evaluation uses that name or the run id as a directory name, both are
+   matched exactly against a fixed list, and the name is mapped to one without
+   the plus sign if the tool needs that. A line that fails is recorded as
+   unscored with the reason; it is not dropped. A run with an empty patch is
+   recorded as `empty_patch` here and is not sent to scoring. This protects the
    tools that read the file. The patch itself stays hostile and is contained
    only by the machine.
 3. **Pin the evaluation.** One commit of the fork, installed in a fresh Python
@@ -77,25 +87,32 @@ machine, on a first run or a resumed one.
    is pulled by digest, and the digests go into the scoring record. A digest
    fixes which image runs, not who built it: the images are built by the dataset
    authors, and the first digest is taken on trust from a tag.
-4. **Pull first, then close the network.** All images are pulled before any
-   patch is on the machine; then the machine's firewall closes outbound
-   traffic. The evaluation is not allowed to build an image; a task whose image
-   is missing is reported as unusable.
+4. **Fetch first, then close the network.** The images and the dataset are
+   fetched before any patch is on the machine; then outbound traffic is closed
+   on the host, where the machine cannot reopen it. The evaluation is not
+   allowed to build an image; a task whose image is missing is reported as
+   unusable. So is a task whose tests need the network, with the cause
+   recorded.
 5. **Prove the setup on the reference fix first.** Run the evaluation with
-   `gold` on the picked tasks. A task whose reference fix does not pass cannot
-   score anything and is reported as unusable, with the count. No agent patch is
-   scored until this has been done.
+   `gold` on the picked tasks, with the network closed as it will be for the
+   patches. A task whose reference fix does not pass cannot score anything and
+   is reported as unusable, with the count. No agent patch is scored until this
+   has been done.
 6. **Score each arm's file** with its own run id, one worker, and limits on
-   time, memory, processes and disk for each test run. A run that hits a limit
-   is recorded as `timeout` or `error`, not as unresolved.
+   time, memory, processes and disk for each test run.
 7. **Read the report into a record of our own** rather than trusting its
    summary: per task and arm, one of `resolved`, `unresolved`, `empty_patch`,
-   `patch_did_not_apply`, `timeout`, `error`, `unusable_task`, `unscored`. An
-   empty file, a missing task or a report that cannot be parsed is a failure of
-   the scoring step, not zero resolved. Reports and logs hold test output that a
-   patch controls: they come out as plain files, as in the runbook's step 8, and
-   are read as text.
-8. **Join by instance id and arm** to `records.jsonl`, on the laptop.
+   `patch_did_not_apply`, `timeout`, `error`, `unusable_task`, `unscored`,
+   `not_run`. `not_run` is a task and arm the batch never finished, so it has no
+   line in `outcomes.jsonl`. Whether a patch that did not apply, a limit that
+   was hit and another error can be told apart depends on what the report says,
+   which is not known; where they cannot, the record says `error` and keeps the
+   tool's own text. An empty file, a missing task or a report that cannot be
+   parsed is a failure of the scoring step, not zero resolved. Reports and logs
+   hold test output that a patch controls: they come out as plain files, as in
+   the runbook's step 8, and are read as text.
+8. **Join by instance id and arm**, on the laptop, to the records rebuilt in
+   step 1.
 
 ## What a score will and will not mean
 
@@ -115,13 +132,15 @@ machine, on a first run or a resumed one.
 
 No model is called. It needs a machine with Docker, disk for the images (size
 per image not known) and time for each repository's tests. For the pilot that
-is six patches plus three reference runs.
+is up to six patches (an empty one is not scored) plus three reference runs.
 
 ## Order of work
 
-1. Find out the unknowns above by reading the fork's code at one commit; write
-   them into this note. No run.
-2. Build the predictions check (step 2) and the record reader (steps 7 and 8)
+1. Find out the unknowns above: most by reading the fork's code at one commit,
+   image existence and size by asking the registry. Write them into this note.
+   No run.
+2. Build the rebuild from `outcomes.jsonl` (step 1), the predictions check
+   (step 2) and the record reader (steps 7 and 8)
    in this repository, with tests against made-up reports, including the empty
    and unreadable cases. No Docker needed.
 3. Write the scoring machine's steps into a runbook, as a draft.
