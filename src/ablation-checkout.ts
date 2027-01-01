@@ -232,20 +232,22 @@ export function createClone(config: CloneConfig): CloneInstance {
     const directory = await mkdtemp(join(parent ?? config.workRoot, `${instanceId}-`));
     const remove = (): Promise<void> => rm(directory, { recursive: true, force: true });
     try {
-      // No checkout during clone, so the only tree ever written is the base commit.
-      await git(config.workRoot, [
+      // Only the base commit is fetched: no later history, no other branch and no tag,
+      // so the commit that fixed the issue is not in the checkout.
+      await git(config.workRoot, ['init', '--quiet', '--template=', '--', directory]);
+      await git(directory, [
         '-c',
         'core.hooksPath=/dev/null',
         '-c',
         'core.fsmonitor=false',
-        'clone',
+        'fetch',
         '--quiet',
-        '--no-checkout',
+        '--depth=1',
+        '--no-tags',
         '--no-recurse-submodules',
-        '--template=',
         '--',
         source(repo),
-        directory,
+        baseCommit,
       ]);
       await git(directory, [
         '-c',
@@ -255,7 +257,7 @@ export function createClone(config: CloneConfig): CloneInstance {
         'checkout',
         '--quiet',
         '--detach',
-        baseCommit,
+        'FETCH_HEAD',
       ]);
       const head = await git(directory, ['rev-parse', 'HEAD']);
       if (head !== baseCommit) throw new Error('checkout is not at the base commit');

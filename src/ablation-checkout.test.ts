@@ -92,6 +92,26 @@ describe('createCheckout', () => {
     expect(git(origin, 'rev-parse', 'HEAD')).toBe(second);
   });
 
+  it('brings only the base commit: no later commit, no branch, no tag, no remote', async () => {
+    git(origin, 'tag', 'fixed', second);
+    const third = (() => {
+      writeFileSync(join(origin, 'file.txt'), 'third');
+      git(origin, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '--quiet', '-am', 'third');
+      return git(origin, 'rev-parse', 'HEAD');
+    })();
+    const { prepare, buildStages } = checkout();
+    await prepare({ instanceId: 'a__b-1', repo: 'a/b', baseCommit: second });
+    const directory = buildStages.mock.calls[0]?.[0].scanTarget ?? '';
+    expect(git(directory, 'rev-parse', 'HEAD')).toBe(second);
+    expect(git(directory, 'rev-list', '--all', '--count')).toBe('1');
+    expect(() => git(directory, 'cat-file', '-e', `${third}^{commit}`)).toThrow();
+    // The commit before the base is not needed either; only the base tree is.
+    expect(() => git(directory, 'cat-file', '-e', `${first}^{commit}`)).toThrow();
+    expect(git(directory, 'tag', '--list')).toBe('');
+    expect(git(directory, 'branch', '--all', '--list')).not.toMatch(/main|remotes/);
+    expect(git(directory, 'remote')).toBe('');
+  });
+
   it('gives each call its own directory', async () => {
     const { prepare, buildStages } = checkout();
     await prepare({ instanceId: 'a__b-1', repo: 'a/b', baseCommit: first });
@@ -181,7 +201,7 @@ describe('createCheckout', () => {
     const buildStages = vi.fn((): DevPipelineStages => STAGES);
     const prepare = createCheckout({ workRoot, cloneSource: () => origin, buildStages });
     await expect(prepare({ instanceId: 'a__b-1', repo: 'a/b', baseCommit: first })).rejects.toThrow(
-      /clone failed/,
+      /fetch failed/,
     );
     expect(buildStages).not.toHaveBeenCalled();
     expect(readdirSync(workRoot)).toEqual([]);
@@ -227,7 +247,7 @@ describe('createCheckout', () => {
         gitTimeoutMs: 300,
       });
       await expect(prepare({ instanceId: 'a__b-1', repo: 'a/b', baseCommit: first })).rejects.toThrow(
-        /clone timed out/,
+        /init timed out/,
       );
     } finally {
       process.env['PATH'] = savedPath;
