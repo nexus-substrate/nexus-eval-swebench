@@ -176,7 +176,11 @@ first run or a resumed one.
    other settings build or delete. If a digest changes, the reference-fix run
    is done again. A digest fixes which image runs, not who built it: the images
    are built by the dataset authors, and the first digest is taken on trust
-   from a tag.
+   from a tag. The rows file is made by
+   `nexus-eval-ablation-score-rows`, run on made-up rows only: it ties the rows
+   to the pick by the fingerprint of the rows file the pick recorded, and makes
+   the refusals above, with a row that has no `install_config` refused too. The
+   digest rewrite, and the comparison after it, are not built.
 4. **Fetch first, then close the network.** The images are fetched before any
    patch is on the scoring machine; then its outbound traffic is refused (not
    silently dropped, which would leave the tool waiting) from outside it, on
