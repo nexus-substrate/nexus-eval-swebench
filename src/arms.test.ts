@@ -4,12 +4,16 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { DevPipelineStages, PipelineTask } from 'nexus-agents';
-import { ARM_IDS, MEASUREMENT_ONLY, buildAblationArm, isArmId } from './arms.js';
+import { ARM_IDS, MEASUREMENT_ONLY, buildAblationArm, isArmId, stubbedStagesOf } from './arms.js';
 
 const buildArm = (id: Parameters<typeof buildAblationArm>[0], real: DevPipelineStages) =>
   buildAblationArm(id, real, MEASUREMENT_ONLY);
 
-const TASK: PipelineTask = { id: 't1', title: 'Fix it', description: 'Fix the bug' } as PipelineTask;
+const TASK: PipelineTask = {
+  id: 't1',
+  title: 'Fix it',
+  description: 'Fix the bug',
+} as PipelineTask;
 
 /** A fake stage set whose `withWorkspace` and `withAcceptance` rebuild every stage, as the real one does. */
 function fakeStages(label = 'real'): DevPipelineStages {
@@ -22,13 +26,25 @@ function fakeStages(label = 'real'): DevPipelineStages {
           recommendations: [],
           qualitySignals: { totalFound: 1, newItems: 1, alreadyInRegistry: 0 },
         },
-      })
+      }),
     ),
     plan: vi.fn(() => Promise.resolve(`${tag} plan`)),
-    vote: vi.fn(() => Promise.resolve({ kind: 'rejected' as const, feedback: `${tag} no`, approvalPercentage: 0 })),
+    vote: vi.fn(() =>
+      Promise.resolve({
+        kind: 'rejected' as const,
+        feedback: `${tag} no`,
+        approvalPercentage: 0,
+      }),
+    ),
     decompose: vi.fn(() => Promise.resolve([TASK])),
     implement: vi.fn(() => Promise.resolve(`${tag} patch`)),
-    qaReview: vi.fn(() => Promise.resolve({ verdict: 'reject' as const, feedback: `${tag} bad`, issues: ['x'] })),
+    qaReview: vi.fn(() =>
+      Promise.resolve({
+        verdict: 'reject' as const,
+        feedback: `${tag} bad`,
+        issues: ['x'],
+      }),
+    ),
     securityScan: vi.fn(() => Promise.resolve({ passed: true, feedback: '' })),
     qualityGate: vi.fn(() => Promise.resolve({ passed: true, feedback: '' })),
     withWorkspace: vi.fn(() => make(`${tag}+workspace`)),
@@ -59,8 +75,12 @@ describe('buildArm', () => {
     const arm = buildArm('full', real);
     expect(arm.stubbed).toEqual([]);
     expect(arm.stages).not.toBe(real);
-    await expect(arm.stages.vote('plan', 'research')).resolves.toMatchObject({ kind: 'rejected' });
-    await expect(arm.stages.qaReview(TASK, 'patch')).resolves.toMatchObject({ verdict: 'reject' });
+    await expect(arm.stages.vote('plan', 'research')).resolves.toMatchObject({
+      kind: 'rejected',
+    });
+    await expect(arm.stages.qaReview(TASK, 'patch')).resolves.toMatchObject({
+      verdict: 'reject',
+    });
   });
 
   it.each(ARM_IDS)('%s: never replaces the security scan or the quality gate', (id) => {
@@ -76,7 +96,11 @@ describe('buildArm', () => {
     const context = await arm.stages.research('task');
     expect(context.text).toBe('');
     expect(context.metadata.discoveredItems).toEqual([]);
-    expect(context.metadata.qualitySignals).toEqual({ totalFound: 0, newItems: 0, alreadyInRegistry: 0 });
+    expect(context.metadata.qualitySignals).toEqual({
+      totalFound: 0,
+      newItems: 0,
+      alreadyInRegistry: 0,
+    });
     expect(real.research).not.toHaveBeenCalled();
     expect(arm.stubbed).toEqual(['research']);
   });
@@ -107,7 +131,9 @@ describe('buildArm', () => {
     const arm = buildArm('minus-vote', real);
     await expect(arm.stages.plan('task', 'research')).resolves.toBe('real plan');
     await expect(arm.stages.implement(TASK)).resolves.toBe('real patch');
-    await expect(arm.stages.qaReview(TASK, 'patch')).resolves.toMatchObject({ verdict: 'reject' });
+    await expect(arm.stages.qaReview(TASK, 'patch')).resolves.toMatchObject({
+      verdict: 'reject',
+    });
   });
 
   it('minus-qa: the stub survives withWorkspace, which rebuilds the real stages', async () => {
@@ -115,14 +141,18 @@ describe('buildArm', () => {
     const arm = buildArm('minus-qa', real);
     const bound = arm.stages.withWorkspace?.({ root: '/scratch' } as never);
     expect(bound).toBeDefined();
-    await expect(bound?.qaReview(TASK, 'patch')).resolves.toMatchObject({ verdict: 'pass' });
+    await expect(bound?.qaReview(TASK, 'patch')).resolves.toMatchObject({
+      verdict: 'pass',
+    });
     // The rebuilt real stages are still used for everything else.
     await expect(bound?.implement(TASK)).resolves.toBe('real+workspace patch');
   });
 
   it('minus-research: the stub survives withWorkspace', async () => {
     const real = fakeStages();
-    const bound = buildArm('minus-research', real).stages.withWorkspace?.({ root: '/scratch' } as never);
+    const bound = buildArm('minus-research', real).stages.withWorkspace?.({
+      root: '/scratch',
+    } as never);
     await expect(bound?.research('task')).resolves.toMatchObject({ text: '' });
   });
 
@@ -130,7 +160,9 @@ describe('buildArm', () => {
     const real = fakeStages();
     const arm = buildArm('minus-vote', real);
     const bound = arm.stages.withAcceptance?.({} as never).withWorkspace?.({ root: '/scratch' } as never);
-    await expect(bound?.vote('plan', 'research')).resolves.toMatchObject({ kind: 'approved' });
+    await expect(bound?.vote('plan', 'research')).resolves.toMatchObject({
+      kind: 'approved',
+    });
     await expect(bound?.plan('task', 'research')).resolves.toBe('real+acceptance+workspace plan');
   });
 
@@ -145,6 +177,14 @@ describe('buildArm', () => {
   it('does not change the stage set it was given', async () => {
     const real = fakeStages();
     buildArm('minus-qa', real);
-    await expect(real.qaReview(TASK, 'patch')).resolves.toMatchObject({ verdict: 'reject' });
+    await expect(real.qaReview(TASK, 'patch')).resolves.toMatchObject({
+      verdict: 'reject',
+    });
+  });
+});
+
+describe('stubbedStagesOf', () => {
+  it.each(ARM_IDS)('%s: matches what the built arm stubs', (id) => {
+    expect(stubbedStagesOf(id)).toEqual(buildArm(id, fakeStages()).stubbed);
   });
 });

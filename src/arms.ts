@@ -69,7 +69,11 @@ const STUBS: Readonly<Record<Exclude<ArmId, 'full'>, Stubs>> = {
   },
   'minus-qa': {
     qaReview: () =>
-      Promise.resolve({ verdict: 'pass', feedback: 'stubbed: no review was run', issues: [] }),
+      Promise.resolve({
+        verdict: 'pass',
+        feedback: 'stubbed: no review was run',
+        issues: [],
+      }),
   },
 };
 
@@ -90,6 +94,15 @@ function withStubs(real: DevPipelineStages, stubs: Stubs): DevPipelineStages {
   return stages;
 }
 
+function stubsOf(id: ArmId): Stubs {
+  return id === 'full' ? {} : STUBS[id];
+}
+
+/** The stages an arm stubs, without building it. */
+export function stubbedStagesOf(id: ArmId): readonly StubbedStage[] {
+  return Object.keys(stubsOf(id)) as StubbedStage[];
+}
+
 /** The acknowledgement `buildAblationArm` requires. */
 export const MEASUREMENT_ONLY = 'measurement-only';
 
@@ -102,6 +115,10 @@ export function buildAblationArm(id: ArmId, real: DevPipelineStages, ack: typeof
   if (ack !== MEASUREMENT_ONLY) {
     throw new Error('buildAblationArm is for measurement only; pass MEASUREMENT_ONLY to acknowledge');
   }
-  const stubs: Stubs = id === 'full' ? {} : STUBS[id];
-  return { id, stages: withStubs(real, stubs), stubbed: Object.keys(stubs) as StubbedStage[] };
+  const stubs = stubsOf(id);
+  return {
+    id,
+    stages: withStubs(real, stubs),
+    stubbed: Object.keys(stubs) as StubbedStage[],
+  };
 }
