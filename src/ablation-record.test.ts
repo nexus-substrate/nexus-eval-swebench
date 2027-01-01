@@ -2,11 +2,17 @@ import type { DevPipelineResult } from "nexus-agents";
 import { describe, expect, it } from "vitest";
 
 import {
+  MAX_PATCH_BYTES,
   UNMEASURED,
   armModelName,
   buildAblationOutcome,
+  buildErroredOutcome,
   toPredictionsJsonl,
+  toRecordsJsonl,
 } from "./ablation-record.js";
+
+type Changes = NonNullable<DevPipelineResult["changes"]>;
+type Task = DevPipelineResult["tasks"][number];
 
 function result(over: Partial<DevPipelineResult> = {}): DevPipelineResult {
   return {
@@ -18,166 +24,289 @@ function result(over: Partial<DevPipelineResult> = {}): DevPipelineResult {
     securityPassed: true,
     securityRan: true,
     ...over,
-  } as DevPipelineResult;
+  };
 }
 
-function changes(
-  status: "changes" | "no_changes" | "tampered",
-  diff: string,
-): DevPipelineResult["changes"] {
-  return { status, diff, empty: diff === "" } as DevPipelineResult["changes"];
+function changes(status: Changes["status"], diff: string): Changes {
+  return {
+    status,
+    diff,
+    empty: diff === "",
+    baseSha: "abc123",
+    worktreePath: "/host/secret/scratch",
+    worktreeRemoved: true,
+    dependencies: {
+      status: "failed",
+      manager: "npm",
+      reason: "reason with /host/path",
+    },
+    isolation: { mode: "best-effort", reason: "no sandbox at /host/bin" },
+  };
+}
+
+function task(status: Task["status"]): Task {
+  return {
+    id: status,
+    title: "t",
+    description: "d",
+    assignedTo: "code" as Task["assignedTo"],
+    status,
+  };
 }
 
 const FULL = { id: "full", stubbed: [] } as const;
+const MINUS_VOTE = { id: "minus-vote", stubbed: ["vote"] } as const;
+const MINUS_QA = { id: "minus-qa", stubbed: ["qaReview"] } as const;
+
+function build(
+  over: Partial<DevPipelineResult> = {},
+  arm: Parameters<typeof buildAblationOutcome>[0]["arm"] = FULL,
+) {
+  return buildAblationOutcome({
+    instanceId: "django__django-1",
+    arm,
+    result: result(over),
+    durationMs: 12,
+  });
+}
 
 describe("buildAblationOutcome", () => {
   it("carries the captured diff as the prediction patch, named for the arm", () => {
-    const out = buildAblationOutcome({
-      instanceId: "django__django-1",
-      arm: FULL,
-      result: result({ changes: changes("changes", "diff --git a/x b/x\n") }),
-      durationMs: 12,
-    });
+    const out = build({ changes: changes("changes", "diff --git a/x b/x\n") });
     expect(out.prediction).toEqual({
       instance_id: "django__django-1",
       model_name_or_path: "nexus-agents+full",
       model_patch: "diff --git a/x b/x\n",
     });
     expect(out.record.patchStatus).toBe("changes");
-    expect(out.record.patchBytes).toBe(19);
     expect(out.record.durationMs).toBe(12);
+    expect(out.record.pipelineThrew).toBe(false);
+  });
+
+  it("counts patch size in bytes, not characters", () => {
+    expect(build({ changes: changes("changes", "é€") }).record.patchBytes).toBe(
+      5,
+    );
   });
 
   it("never claims an instance is resolved, even when the pipeline completed with a patch", () => {
-    const out = buildAblationOutcome({
-      instanceId: "i",
-      arm: FULL,
-      result: result({ changes: changes("changes", "diff") }),
-      durationMs: 1,
-    });
-    expect(out.record.pipelineCompleted).toBe(true);
+    const out = build({ changes: changes("changes", "diff") });
+    expect(out.record.pipelineSelfReportedCompleted).toBe(true);
     expect(out.record.resolved).toBe(UNMEASURED);
   });
 
   it("reports model calls and tokens as unmeasured, not zero", () => {
-    const out = buildAblationOutcome({
-      instanceId: "i",
-      arm: FULL,
-      result: result(),
-      durationMs: 1,
-    });
+    const out = build();
     expect(out.record.modelCalls).toBe(UNMEASURED);
     expect(out.record.tokens).toBe(UNMEASURED);
   });
 
-  it("gives an empty patch and status none when the run captured nothing", () => {
-    const out = buildAblationOutcome({
-      instanceId: "i",
-      arm: FULL,
-      result: result(),
-      durationMs: 1,
-    });
+  it("gives an empty patch and unmeasured provenance when the run captured nothing", () => {
+    const out = build();
     expect(out.prediction.model_patch).toBe("");
     expect(out.record.patchStatus).toBe("none");
     expect(out.record.patchBytes).toBe(0);
+    expect(out.record.baseSha).toBe(UNMEASURED);
+    expect(out.record.isolationMode).toBe(UNMEASURED);
+    expect(out.record.dependencies).toBe(UNMEASURED);
+    expect(out.record.acceptanceBinding).toBe(UNMEASURED);
   });
 
-  it("does not pass on the text of a tampered capture", () => {
-    const out = buildAblationOutcome({
-      instanceId: "i",
-      arm: FULL,
-      result: result({
-        changes: changes("tampered", "diff that must not be used"),
-      }),
-      durationMs: 1,
+  it("keeps the base commit, isolation mode and dependency status, and no host detail", () => {
+    const out = build({
+      changes: changes("changes", "diff"),
+      warnings: ["ran scripts in /host/dir"],
+      securityNote: "note with /host/path",
+    });
+    expect(out.record.baseSha).toBe("abc123");
+    expect(out.record.isolationMode).toBe("best-effort");
+    expect(out.record.dependencies).toBe("failed");
+    expect(out.record.warningCount).toBe(1);
+    expect(JSON.stringify(out)).not.toContain("/host");
+  });
+
+  it("does not pass on the text of a tampered capture, or the success the run reported", () => {
+    const out = build({
+      changes: changes("tampered", "diff that must not be used"),
     });
     expect(out.prediction.model_patch).toBe("");
     expect(out.record.patchStatus).toBe("tampered");
+    expect(out.record.patchBytes).toBe(0);
+    expect(out.record.pipelineSelfReportedCompleted).toBe(false);
+    expect("securityPassed" in out.record).toBe(false);
+  });
+
+  it("drops an oversize patch whole and records its true size", () => {
+    const atLimit = build({
+      changes: changes("changes", "a".repeat(MAX_PATCH_BYTES)),
+    });
+    expect(atLimit.record.patchStatus).toBe("changes");
+    const over = build({
+      changes: changes("changes", "a".repeat(MAX_PATCH_BYTES + 1)),
+    });
+    expect(over.record.patchStatus).toBe("oversize");
+    expect(over.record.patchBytes).toBe(MAX_PATCH_BYTES + 1);
+    expect(over.prediction.model_patch).toBe("");
   });
 
   it("marks the iteration count of a stubbed stage as unmeasured and lists the stub", () => {
-    const vote = buildAblationOutcome({
-      instanceId: "i",
-      arm: { id: "minus-vote", stubbed: ["vote"] },
-      result: result(),
-      durationMs: 1,
-    });
+    const vote = build({}, MINUS_VOTE);
     expect(vote.record.stubbed).toEqual(["vote"]);
     expect(vote.record.voteIterations).toBe(UNMEASURED);
     expect(vote.record.qaIterations).toBe(3);
 
-    const qa = buildAblationOutcome({
-      instanceId: "i",
-      arm: { id: "minus-qa", stubbed: ["qaReview"] },
-      result: result(),
-      durationMs: 1,
-    });
+    const qa = build({}, MINUS_QA);
     expect(qa.record.qaIterations).toBe(UNMEASURED);
     expect(qa.record.voteIterations).toBe(2);
   });
 
-  it("reports a security verdict only when the scan ran", () => {
-    const ran = buildAblationOutcome({
-      instanceId: "i",
-      arm: FULL,
-      result: result({ securityRan: true, securityPassed: false }),
-      durationMs: 1,
+  describe("plan status", () => {
+    it("is approved only when a real vote ran and the pipeline reported no failure", () => {
+      expect(build().record.planStatus).toBe("approved");
     });
+
+    it("is stubbed, never approved, when the vote was stubbed", () => {
+      expect(build({}, MINUS_VOTE).record.planStatus).toBe("stubbed");
+    });
+
+    it("passes on a failure the pipeline reported, in any arm", () => {
+      expect(
+        build({ completed: false, planStatus: "no_quorum" }).record.planStatus,
+      ).toBe("no_quorum");
+      expect(build({ planStatus: "empty" }, MINUS_VOTE).record.planStatus).toBe(
+        "empty",
+      );
+      expect(build({ planStatus: "unapproved" }).record.planStatus).toBe(
+        "unapproved",
+      );
+    });
+
+    it("is unmeasured when the result shows no vote round or no plan", () => {
+      expect(build({ voteIterations: 0 }).record.planStatus).toBe(UNMEASURED);
+      expect(build({ plan: "" }).record.planStatus).toBe(UNMEASURED);
+    });
+  });
+
+  it("counts tasks by status", () => {
+    const out = build({
+      tasks: [task("done"), task("done"), task("rejected")],
+    });
+    expect(out.record.taskCounts).toEqual({
+      pending: 0,
+      in_progress: 0,
+      review: 0,
+      done: 2,
+      rejected: 1,
+    });
+  });
+
+  it("reports a security verdict only when the scan ran", () => {
+    const ran = build({ securityRan: true, securityPassed: false });
     expect(ran.record.securityRan).toBe(true);
     expect(ran.record.securityPassed).toBe(false);
 
-    const skipped = buildAblationOutcome({
-      instanceId: "i",
-      arm: FULL,
-      result: result({ securityRan: false, securityPassed: false }),
-      durationMs: 1,
-    });
+    const skipped = build({ securityRan: false, securityPassed: false });
     expect(skipped.record.securityRan).toBe(false);
     expect("securityPassed" in skipped.record).toBe(false);
 
+    const { securityRan: _omitted, ...withoutRan } = result({
+      securityPassed: true,
+    });
     const absent = buildAblationOutcome({
       instanceId: "i",
       arm: FULL,
-      result: result({ securityRan: undefined, securityPassed: false }),
+      result: withoutRan,
       durationMs: 1,
     });
     expect(absent.record.securityRan).toBe(UNMEASURED);
     expect("securityPassed" in absent.record).toBe(false);
   });
 
-  it("records a plan that never got approved", () => {
-    const out = buildAblationOutcome({
-      instanceId: "i",
-      arm: FULL,
-      result: result({ completed: false, planStatus: "no_quorum" }),
-      durationMs: 1,
+  it.each(["", ".hidden", "../x", "a/b", "a b", "a\nb"])(
+    "refuses the instance id %j",
+    (id) => {
+      expect(() =>
+        buildAblationOutcome({
+          instanceId: id,
+          arm: FULL,
+          result: result(),
+          durationMs: 1,
+        }),
+      ).toThrow(/instance id/);
+    },
+  );
+});
+
+describe("buildErroredOutcome", () => {
+  it("gives an empty prediction and measures nothing", () => {
+    const out = buildErroredOutcome({
+      instanceId: "sympy__sympy-2",
+      arm: MINUS_QA,
+      durationMs: 7,
     });
-    expect(out.record.planStatus).toBe("no_quorum");
-    expect(out.record.pipelineCompleted).toBe(false);
+    expect(out.prediction).toEqual({
+      instance_id: "sympy__sympy-2",
+      model_name_or_path: "nexus-agents+minus-qa",
+      model_patch: "",
+    });
+    expect(out.record).toMatchObject({
+      pipelineThrew: true,
+      patchStatus: "error",
+      pipelineSelfReportedCompleted: UNMEASURED,
+      planStatus: UNMEASURED,
+      taskCounts: UNMEASURED,
+      securityRan: UNMEASURED,
+      resolved: UNMEASURED,
+      stubbed: ["qaReview"],
+      durationMs: 7,
+    });
+  });
+
+  it("checks the instance id too", () => {
+    expect(() =>
+      buildErroredOutcome({ instanceId: "../x", arm: FULL, durationMs: 1 }),
+    ).toThrow(/instance id/);
   });
 });
 
-describe("toPredictionsJsonl", () => {
+describe("jsonl writers", () => {
   it("writes one prediction per line and nothing for an empty list", () => {
-    const a = buildAblationOutcome({
-      instanceId: "a",
-      arm: FULL,
-      result: result({ changes: changes("changes", "line1\nline2\n") }),
-      durationMs: 1,
-    });
-    const b = buildAblationOutcome({
+    const a = build({ changes: changes("changes", "line1\nline2\n") });
+    const b = buildErroredOutcome({
       instanceId: "b",
       arm: FULL,
-      result: result(),
       durationMs: 1,
     });
-    const text = toPredictionsJsonl([a, b]);
-    const lines = text.split("\n");
+    const lines = toPredictionsJsonl([a, b]).split("\n");
     expect(lines).toHaveLength(3);
     expect(lines[2]).toBe("");
     expect(JSON.parse(lines[0] ?? "")).toEqual(a.prediction);
     expect(JSON.parse(lines[1] ?? "")).toEqual(b.prediction);
     expect(toPredictionsJsonl([])).toBe("");
+  });
+
+  it("escapes characters that some readers treat as line breaks, and round-trips them", () => {
+    const diff = "a\u2028b\u2029c\u0085d\n";
+    const out = build({ changes: changes("changes", diff) });
+    const text = toPredictionsJsonl([out]);
+    expect(text).not.toMatch(/[\u0085\u2028\u2029]/);
+    expect(text.endsWith("\n")).toBe(true);
+    expect((JSON.parse(text) as { model_patch: string }).model_patch).toBe(
+      diff,
+    );
+  });
+
+  it("writes records in the same order as predictions", () => {
+    const a = build();
+    const b = buildErroredOutcome({
+      instanceId: "b",
+      arm: FULL,
+      durationMs: 1,
+    });
+    const lines = toRecordsJsonl([a, b]).split("\n");
+    expect(lines).toHaveLength(3);
+    expect(JSON.parse(lines[0] ?? "")).toEqual(a.record);
+    expect(JSON.parse(lines[1] ?? "")).toEqual(b.record);
   });
 });
 
