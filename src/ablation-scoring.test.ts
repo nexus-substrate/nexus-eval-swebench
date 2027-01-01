@@ -3,111 +3,158 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import { MAX_PATCH_BYTES, armModelName } from './ablation-record.js';
-import { PRE_SCORE_STATES, SCORE_VERDICTS, rebuildFromOutcomes } from './ablation-scoring.js';
+import {
+  MAX_FAULTS_LISTED,
+  MAX_LINE_CHARS,
+  PRE_SCORE_STATES,
+  SCORE_VERDICTS,
+  rebuildFromOutcomes,
+} from './ablation-scoring.js';
+import type { RebuildInput } from './ablation-scoring.js';
 import type { ArmId } from './arms.js';
 
-const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
+const sha = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');
+const bytes = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 
-function line(instanceId: string, arm: ArmId, patch: string, over: Record<string, unknown> = {}): string {
+/** A line as the batch writes it: JSON.stringify of prediction and record, then a newline. */
+function line(instanceId: string, arm: ArmId, patch: string, record: Record<string, unknown> = {}): string {
   return `${JSON.stringify({
     prediction: { instance_id: instanceId, model_name_or_path: armModelName(arm), model_patch: patch },
-    record: { instanceId, arm, patchBytes: Buffer.byteLength(patch) },
-    ...over,
+    record: { instanceId, arm, ...record },
   })}\n`;
 }
 
-const batch = { instances: ['a__a-1', 'b__b-2'], arms: ['full', 'minus-qa'] as ArmId[] };
+const batch: RebuildInput = { instances: ['a__a-1', 'b__b-2'], arms: ['full', 'minus-qa'] };
+const rebuild = (text: string, input: RebuildInput = batch) => rebuildFromOutcomes(bytes(text), input);
 const state = (out: ReturnType<typeof rebuildFromOutcomes>, instanceId: string, arm: string) =>
   out.runs.find((run) => run.instanceId === instanceId && run.arm === arm);
+const recordsOf = (out: ReturnType<typeof rebuildFromOutcomes>): Record<string, unknown>[] =>
+  out.records
+    .split('\n')
+    .filter((row) => row !== '')
+    .map((row) => JSON.parse(row) as Record<string, unknown>);
 
 describe('rebuildFromOutcomes', () => {
-  it('lists every run of the batch, in batch order, whatever the file holds', () => {
-    const out = rebuildFromOutcomes('', batch);
+  it('lists every run of the batch, in batch order, for an empty file', () => {
+    const out = rebuild('');
     expect(out.runs.map((run) => `${run.arm}/${run.instanceId}/${run.state}`)).toEqual([
       'full/a__a-1/not_run',
       'full/b__b-2/not_run',
       'minus-qa/a__a-1/not_run',
       'minus-qa/b__b-2/not_run',
     ]);
-    expect(out.predictions).toEqual({ full: '', 'minus-qa': '' });
+    expect([...out.predictions]).toEqual([
+      ['full', ''],
+      ['minus-qa', ''],
+    ]);
     expect(out.records).toBe('');
     expect(out.faults).toEqual([]);
+    expect(out.faultCount).toBe(0);
     expect(out.outcomesSha256).toBe(sha(''));
+    expect(out.fingerprintChecked).toBe(false);
+  });
+
+  it('lists every run of the batch when the file holds only lines it cannot use', () => {
+    const out = rebuild('{oops\n[]\n\n');
+    expect(out.runs).toHaveLength(4);
+    expect(out.runs.every((run) => run.state === 'not_run')).toBe(true);
+    expect(out.faultCount).toBe(3);
   });
 
   it('writes a prediction of exactly three fields for a run with a patch', () => {
     const text = line('a__a-1', 'full', 'diff --git a/x b/x\n');
-    const out = rebuildFromOutcomes(text, batch);
+    const out = rebuild(text);
     expect(state(out, 'a__a-1', 'full')?.state).toBe('to_score');
-    expect(out.predictions.full).toBe(
+    expect(out.predictions.get('full')).toBe(
       `${JSON.stringify({
         instance_id: 'a__a-1',
         model_name_or_path: 'nexus-agents+full',
         model_patch: 'diff --git a/x b/x\n',
       })}\n`,
     );
-    expect(out.predictions['minus-qa']).toBe('');
-    expect(out.records).toBe(`${JSON.stringify({ instanceId: 'a__a-1', arm: 'full', patchBytes: 19 })}\n`);
+    expect(out.predictions.get('minus-qa')).toBe('');
     expect(out.outcomesSha256).toBe(sha(text));
   });
 
-  it('marks an empty patch and sends nothing to scoring for it', () => {
-    const out = rebuildFromOutcomes(line('a__a-1', 'full', ''), batch);
+  it('marks an empty patch, keeps its record and sends nothing to scoring for it', () => {
+    const out = rebuild(line('a__a-1', 'full', '', { patchStatus: 'base_mismatch', errorStage: 'none' }));
     expect(state(out, 'a__a-1', 'full')?.state).toBe('empty_patch');
-    expect(out.predictions.full).toBe('');
-    expect(out.records).not.toBe('');
+    expect(out.predictions.get('full')).toBe('');
+    expect(recordsOf(out)).toEqual([
+      {
+        instanceId: 'a__a-1',
+        arm: 'full',
+        preScore: 'empty_patch',
+        patchStatus: 'base_mismatch',
+        patchBytes: 'unmeasured',
+        errorStage: 'none',
+        planStatus: 'unmeasured',
+        durationMs: 'unmeasured',
+      },
+    ]);
   });
 
-  it('keeps a bad line as unscored with its reason instead of dropping it', () => {
+  it('keeps a bad line as unscored with its reason, and keeps its record', () => {
+    const good = line('a__a-1', 'full', 'p');
     const cases: [string, string, RegExp][] = [
+      ['an extra field', good.replace('"model_patch"', '"extra":1,"model_patch"'), /three fields/],
+      ['another model name', good.replace('nexus-agents+full', 'nexus-agents+minus-qa'), /name of its arm/],
+      ['a patch that is not text', good.replace('"model_patch":"p"', '"model_patch":1'), /not text/],
       [
-        'an extra field',
-        line('a__a-1', 'full', 'p').replace('"model_patch"', '"extra":1,"model_patch"'),
-        /fields/,
-      ],
-      [
-        'another model name',
-        line('a__a-1', 'full', 'p').replace('nexus-agents+full', 'nexus-agents+minus-qa'),
-        /name/,
-      ],
-      [
-        'a patch that is not text',
-        line('a__a-1', 'full', 'p').replace('"model_patch":"p"', '"model_patch":1'),
-        /text/,
-      ],
-      [
-        'a different prediction id',
-        line('a__a-1', 'full', 'p').replace('"instance_id":"a__a-1"', '"instance_id":"b__b-2"'),
+        'another prediction id',
+        good.replace('"instance_id":"a__a-1"', '"instance_id":"b__b-2"'),
         /instance id/,
       ],
-      ['an oversize patch', line('a__a-1', 'full', 'x'.repeat(MAX_PATCH_BYTES + 1)), /size/],
+      ['an oversize patch', line('a__a-1', 'full', 'x'.repeat(MAX_PATCH_BYTES + 1)), /size limit/],
+      [
+        'a patch with half a character',
+        good.replace('"model_patch":"p"', '"model_patch":"\\ud800"'),
+        /well-formed/,
+      ],
       [
         'no prediction',
         `${JSON.stringify({ record: { instanceId: 'a__a-1', arm: 'full' } })}\n`,
-        /prediction/,
+        /no prediction/,
       ],
     ];
     for (const [name, text, reason] of cases) {
-      const out = rebuildFromOutcomes(text, batch);
+      const out = rebuild(text);
       const run = state(out, 'a__a-1', 'full');
       expect(run?.state, name).toBe('unscored');
       expect(run?.reason, name).toMatch(reason);
-      expect(out.predictions.full, name).toBe('');
+      expect(out.predictions.get('full'), name).toBe('');
       expect(out.faults, name).toEqual([]);
+      expect(recordsOf(out), name).toHaveLength(1);
+      expect(recordsOf(out)[0]?.['preScore'], name).toBe('unscored');
     }
   });
 
+  it('scores a patch of exactly the size limit', () => {
+    const out = rebuild(line('a__a-1', 'full', 'x'.repeat(MAX_PATCH_BYTES)));
+    expect(state(out, 'a__a-1', 'full')?.state).toBe('to_score');
+  });
+
   it('reports a line it cannot tie to a run of the batch as a fault', () => {
+    const good = line('a__a-1', 'full', 'p');
     const cases: [string, string][] = [
       ['not JSON', '{oops\n'],
+      ['an empty line', '\n'],
       ['not an object', '[]\n'],
       ['no record', `${JSON.stringify({ prediction: {} })}\n`],
       ['an instance outside the batch', line('z__z-9', 'full', 'p')],
       ['an arm outside the batch', line('a__a-1', 'minus-vote', 'p')],
-      ['an arm that is not an arm', line('a__a-1', 'full', 'p').replace('"arm":"full"', '"arm":"toString"')],
+      ['an arm that is not an arm', good.replace('"arm":"full"', '"arm":"toString"')],
+      ['a byte order mark', `\ufeff${good}`],
+      ['a carriage return', good.replace('\n', '\r\n')],
+      ['a space after a colon', good.replace('"record":', '"record": ')],
+      ['a repeated key', good.replace('"record":', '"prediction":{},"record":')],
+      ['a repeated patch', good.replace('"model_patch":"p"', '"model_patch":"q","model_patch":"p"')],
+      ['a number spelled another way', line('a__a-1', 'full', 'p', { n: 1 }).replace('"n":1', '"n":1.0')],
+      ['a line over the length limit', `${' '.repeat(MAX_LINE_CHARS + 1)}\n`],
+      ['nesting too deep to write back', `{"record":${'['.repeat(200000)}${']'.repeat(200000)}}\n`],
     ];
     for (const [name, text] of cases) {
-      const out = rebuildFromOutcomes(text + line('b__b-2', 'full', 'ok'), batch);
+      const out = rebuild(text + line('b__b-2', 'full', 'ok'));
       expect(out.faults, name).toHaveLength(1);
       expect(out.faults[0]?.line, name).toBe(1);
       expect(state(out, 'b__b-2', 'full')?.state, name).toBe('to_score');
@@ -115,54 +162,164 @@ describe('rebuildFromOutcomes', () => {
     }
   });
 
-  it('scores neither copy of a run that appears twice', () => {
-    const out = rebuildFromOutcomes(line('a__a-1', 'full', 'one') + line('a__a-1', 'full', 'two'), batch);
-    const run = state(out, 'a__a-1', 'full');
-    expect(run?.state).toBe('unscored');
-    expect(run?.reason).toMatch(/twice|more than once/);
-    expect(out.predictions.full).toBe('');
+  it('scores no copy of a run that appears more than once, however many and in any order', () => {
+    const bad = line('a__a-1', 'full', 'p').replace('nexus-agents+full', 'other');
+    const cases = [
+      line('a__a-1', 'full', 'one') + line('a__a-1', 'full', 'two'),
+      line('a__a-1', 'full', 'one') + line('a__a-1', 'full', 'two') + line('a__a-1', 'full', 'three'),
+      bad + line('a__a-1', 'full', 'valid'),
+    ];
+    for (const text of cases) {
+      const out = rebuild(text);
+      const run = state(out, 'a__a-1', 'full');
+      expect(run?.state).toBe('unscored');
+      expect(run?.reason).toMatch(/more than once/);
+      expect(out.predictions.get('full')).toBe('');
+      expect(recordsOf(out)).toHaveLength(1);
+    }
   });
 
   it('counts a last line cut short as a fault and its run as not run', () => {
     const cut = line('a__a-1', 'full', 'p').slice(0, 20);
-    const out = rebuildFromOutcomes(line('b__b-2', 'full', 'ok') + cut, batch);
-    expect(out.faults).toEqual([{ line: 2, reason: expect.stringMatching(/cut short/) as string }]);
+    const out = rebuild(line('b__b-2', 'full', 'ok') + cut);
+    expect(out.faults).toEqual([{ line: 2, reason: 'the last line is cut short' }]);
     expect(state(out, 'a__a-1', 'full')?.state).toBe('not_run');
     expect(state(out, 'b__b-2', 'full')?.state).toBe('to_score');
   });
 
-  it('refuses a file whose fingerprint is not the expected one, and says nothing of its content', () => {
-    const text = line('a__a-1', 'full', 'p');
-    expect(() => rebuildFromOutcomes(text, { ...batch, expectSha256: sha('other') })).toThrow(/fingerprint/);
-    expect(rebuildFromOutcomes(text, { ...batch, expectSha256: sha(text) }).faults).toEqual([]);
+  it('lists a bounded number of faults and counts them all', () => {
+    const out = rebuild('\n'.repeat(MAX_FAULTS_LISTED + 50));
+    expect(out.faults).toHaveLength(MAX_FAULTS_LISTED);
+    expect(out.faultCount).toBe(MAX_FAULTS_LISTED + 50);
+  });
+
+  it('refuses a file over the size limit before reading it', () => {
+    expect(() => rebuild(line('a__a-1', 'full', 'p'), { ...batch, maxBytes: 10 })).toThrow(/size limit/);
+  });
+
+  it('refuses bytes that are not UTF-8, and fingerprints bytes as sha256sum does', () => {
+    const one = Buffer.concat([Buffer.from('{}'), Buffer.from([0xff, 0x0a])]);
+    const two = Buffer.concat([Buffer.from('{}'), Buffer.from([0xfe, 0x0a])]);
+    expect(() => rebuildFromOutcomes(one, batch)).toThrow(/UTF-8/);
+    expect(() => rebuildFromOutcomes(one, { ...batch, expectSha256: sha(two) })).toThrow(/fingerprint/);
+    const text = line('a__a-1', 'full', 'é\u2028');
+    expect(rebuild(text).outcomesSha256).toBe(sha(Buffer.from(text, 'utf8')));
+  });
+
+  it('refuses a file whose fingerprint is not the expected one, and puts none of the file in the error', () => {
+    const text = line('a__a-1', 'full', 'SECRET-MARK');
+    let message = '';
+    try {
+      rebuild(text, { ...batch, expectSha256: sha('other') });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toMatch(/fingerprint/);
+    expect(message).not.toContain('SECRET-MARK');
+    const ok = rebuild(text, { ...batch, expectSha256: sha(text) });
+    expect(ok.fingerprintChecked).toBe(true);
+    expect(ok.faults).toEqual([]);
+  });
+
+  it('refuses an expected fingerprint that is not 64 lower-case hex digits', () => {
+    for (const bad of ['', 'abc', sha('').toUpperCase(), `${sha('')}0`]) {
+      expect(() => rebuild('', { ...batch, expectSha256: bad }), bad).toThrow(/64 lower-case hex/);
+    }
   });
 
   it('refuses a batch it cannot lay out', () => {
-    expect(() => rebuildFromOutcomes('', { instances: [], arms: ['full'] })).toThrow(/instance/);
-    expect(() => rebuildFromOutcomes('', { instances: ['a__a-1'], arms: [] })).toThrow(/arm/);
-    expect(() => rebuildFromOutcomes('', { instances: ['a__a-1', 'a__a-1'], arms: ['full'] })).toThrow(
-      /twice/,
+    expect(() => rebuild('', { instances: [], arms: ['full'] })).toThrow(/at least one instance/);
+    expect(() => rebuild('', { instances: ['a__a-1'], arms: [] })).toThrow(/at least one arm/);
+    expect(() => rebuild('', { instances: ['a__a-1', 'a__a-1'], arms: ['full'] })).toThrow(
+      /instance is listed twice/,
     );
-    expect(() => rebuildFromOutcomes('', { instances: ['../x'], arms: ['full'] })).toThrow(/instance id/);
-    expect(() => rebuildFromOutcomes('', { instances: ['a__a-1'], arms: ['nope' as ArmId] })).toThrow(/arm/);
+    expect(() => rebuild('', { instances: ['a__a-1'], arms: ['full', 'full'] })).toThrow(
+      /arm is listed twice/,
+    );
+    expect(() => rebuild('', { instances: ['../x'], arms: ['full'] })).toThrow(/instance id/);
+    expect(() => rebuild('', { instances: ['a__a-1'], arms: ['nope' as ArmId] })).toThrow(/not known/);
   });
 
   it('puts each prediction in its own arm and keeps the file order within an arm', () => {
     const text =
       line('b__b-2', 'minus-qa', 'q2') + line('b__b-2', 'full', 'f2') + line('a__a-1', 'full', 'f1');
-    const out = rebuildFromOutcomes(text, batch);
-    const ids = (jsonl: string): string[] =>
-      jsonl
+    const out = rebuild(text);
+    const ids = (jsonl: string | undefined): string[] =>
+      (jsonl ?? '')
         .split('\n')
         .filter((row) => row !== '')
         .map((row) => (JSON.parse(row) as { instance_id: string }).instance_id);
-    expect(ids(out.predictions.full ?? '')).toEqual(['b__b-2', 'a__a-1']);
-    expect(ids(out.predictions['minus-qa'] ?? '')).toEqual(['b__b-2']);
+    expect(ids(out.predictions.get('full'))).toEqual(['b__b-2', 'a__a-1']);
+    expect(ids(out.predictions.get('minus-qa'))).toEqual(['b__b-2']);
+    expect(recordsOf(out).map((r) => `${String(r['arm'])}/${String(r['instanceId'])}`)).toEqual([
+      'minus-qa/b__b-2',
+      'full/b__b-2',
+      'full/a__a-1',
+    ]);
   });
 
-  it('does not let a patch break out of its line', () => {
-    const out = rebuildFromOutcomes(line('a__a-1', 'full', 'a\n{"instance_id":"b__b-2"}\n\u2028'), batch);
-    expect((out.predictions.full ?? '').split('\n')).toHaveLength(2);
+  it('writes a patch on one line, with the characters some readers split on escaped', () => {
+    const patch = 'a\n{"instance_id":"b__b-2"}\n\u2028b\u0085c\u2029';
+    const out = rebuild(line('a__a-1', 'full', patch));
+    const written = out.predictions.get('full') ?? '';
+    expect(written.split('\n')).toHaveLength(2);
+    expect(written).not.toMatch(/[\u0085\u2028\u2029]/);
+    expect((JSON.parse(written) as { model_patch: string }).model_patch).toBe(patch);
+  });
+
+  it('carries on only record fields that pass a check, and nothing else from the record', () => {
+    const out = rebuild(
+      line('a__a-1', 'full', 'p', {
+        patchStatus: 'changes',
+        patchBytes: 1,
+        errorStage: 'none',
+        planStatus: 'approved',
+        durationMs: 1234,
+        secret: 'SECRET-MARK',
+        nested: { deep: ['SECRET-MARK'] },
+      }) +
+        line('b__b-2', 'full', 'p', {
+          patchStatus: '\u001b[31mred',
+          patchBytes: -1,
+          errorStage: 'SECRET-MARK',
+          planStatus: 7,
+          durationMs: 1e300,
+        }),
+    );
+    expect(out.records).not.toContain('SECRET-MARK');
+    expect(out.records).not.toContain('\u001b');
+    expect(recordsOf(out)).toEqual([
+      {
+        instanceId: 'a__a-1',
+        arm: 'full',
+        preScore: 'to_score',
+        patchStatus: 'changes',
+        patchBytes: 1,
+        errorStage: 'none',
+        planStatus: 'approved',
+        durationMs: 1234,
+      },
+      {
+        instanceId: 'b__b-2',
+        arm: 'full',
+        preScore: 'to_score',
+        patchStatus: 'unmeasured',
+        patchBytes: 'unmeasured',
+        errorStage: 'unmeasured',
+        planStatus: 'unmeasured',
+        durationMs: 'unmeasured',
+      },
+    ]);
+  });
+
+  it('is not steered by property names in the file', () => {
+    const text =
+      `${JSON.stringify({ prediction: { __proto__: null }, record: { instanceId: 'a__a-1', arm: 'full' } })}\n` +
+      '{"prediction":{"__proto__":{"instance_id":"b__b-2"}},"record":{"instanceId":"b__b-2","arm":"full"}}\n';
+    const out = rebuild(text);
+    expect(state(out, 'b__b-2', 'full')?.state).toBe('unscored');
+    expect(out.predictions.get('full')).toBe('');
+    expect(({} as Record<string, unknown>)['instance_id']).toBeUndefined();
   });
 });
 
