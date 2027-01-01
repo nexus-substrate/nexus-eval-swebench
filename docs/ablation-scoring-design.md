@@ -153,7 +153,9 @@ first run or a resumed one.
    The tool uses that name as a directory name with only the slash replaced, so
    the name and the run id are both matched exactly against a fixed list. A line that fails is recorded as
    unscored with the reason; it is not dropped. A run with an empty patch is
-   recorded as `empty_patch` here and is not sent to scoring. This protects the
+   recorded as `empty_patch` here and is not sent to scoring. A run the harness
+   refused to start is recorded as `refused`, which is not an empty patch: the
+   arm was never given the task, and arms are compared only on tasks none refused. This protects the
    tools that read the file. The patch itself stays hostile and is contained
    only by the machine.
 3. **Pin the evaluation.** One commit of the fork, installed in a fresh Python
@@ -197,7 +199,7 @@ first run or a resumed one.
    machine; how is open, so today only time would be limited.
 7. **Read the report into a record of our own** rather than trusting its
    summary: per task and arm, one of `resolved`, `unresolved`, `empty_patch`,
-   `patch_did_not_apply`, `timeout`, `error`, `unusable_task`, `unscored`,
+   `patch_did_not_apply`, `timeout`, `error`, `unusable_task`, `refused`, `unscored`,
    `not_run`. `not_run` is a task and arm the batch never finished, so it has no
    line in `outcomes.jsonl`. The tool's summary lists a failed apply and a timeout alike
    under error, and writes no report for either. For a failed apply the reader

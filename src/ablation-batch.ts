@@ -36,7 +36,7 @@ import {
   toPredictionsJsonl,
   toRecordsJsonl,
 } from './ablation-record.js';
-import { ARM_IDS, type ArmId } from './arms.js';
+import { type AnyArmId, isAnyArmId } from './arms.js';
 import type { SweBenchInstance } from './types.js';
 
 /** The largest batch that needs no named approval. */
@@ -46,13 +46,13 @@ const FILE_MODE = 0o600;
 
 export type RunOne = (input: {
   instance: SweBenchInstance;
-  arm: ArmId;
+  arm: AnyArmId;
   signal?: AbortSignal;
 }) => Promise<AblationOutcome>;
 
 export interface BatchInput {
   readonly instances: readonly SweBenchInstance[];
-  readonly arms: readonly ArmId[];
+  readonly arms: readonly AnyArmId[];
   /** `createProcessRunner(...)` in a real run. */
   readonly runOne: RunOne;
   readonly outDir: string;
@@ -90,7 +90,7 @@ export interface BatchSummary {
 
 interface Manifest {
   readonly instances: readonly string[];
-  readonly arms: readonly ArmId[];
+  readonly arms: readonly AnyArmId[];
   readonly approvedBy: string | null;
 }
 
@@ -99,7 +99,7 @@ interface Manifest {
 export function assertBatch(input: Omit<BatchInput, 'runOne' | 'outDir'>): string | null {
   const { instances, arms } = input;
   if (instances.length === 0 || arms.length === 0) throw new Error('a batch needs instances and arms');
-  if (new Set(arms).size !== arms.length || arms.some((arm) => !ARM_IDS.includes(arm))) {
+  if (new Set(arms).size !== arms.length || arms.some((arm) => !isAnyArmId(arm))) {
     throw new Error('arms must be known and named once each');
   }
   for (const instance of instances) assertInstanceId(instance.instanceId);
@@ -288,7 +288,7 @@ async function writeWhole(file: string, text: string): Promise<void> {
 /** Writes the files people and the evaluation read, whole, from the outcomes. */
 async function writeDerived(
   outDir: string,
-  arms: readonly ArmId[],
+  arms: readonly AnyArmId[],
   outcomes: readonly AblationOutcome[],
 ): Promise<void> {
   await writeWhole(join(outDir, 'records.jsonl'), toRecordsJsonl(outcomes));

@@ -25,8 +25,8 @@ import { armModelName, assertInstanceId, jsonLine } from './ablation-record.js';
 import { openScoringRun } from './ablation-report.js';
 import type { TaskFault, TaskVerdict } from './ablation-report.js';
 import { assertApart } from './ablation-score-prep.js';
-import { ARM_IDS, isArmId } from './arms.js';
-import type { ArmId } from './arms.js';
+import { ALL_ARM_IDS, isAnyArmId } from './arms.js';
+import type { AnyArmId } from './arms.js';
 
 export const SCORE_READ_HELP = `nexus-eval-ablation-score-read: read the verdicts of one scoring run
 
@@ -36,7 +36,7 @@ Usage:
 
   --run-dir <dir>      The directory the evaluation was run in, as brought out of the scoring machine.
   --run-id <id>        The run id the evaluation was given. One run id, one directory, used once.
-  --arm <arm>          The arm whose predictions were scored. One of: ${ARM_IDS.join(', ')}.
+  --arm <arm>          The arm whose predictions were scored. One of: ${ALL_ARM_IDS.join(', ')}.
   --runs <file>        runs.jsonl as nexus-eval-ablation-score-prep wrote it. Your own copy.
   --timeout <seconds>  The --timeout the evaluation was given.
   --out <new dir>      Where to write. It must not exist, and must be apart from --run-dir.
@@ -70,7 +70,7 @@ export interface ScoreReadDeps {
 interface Plan {
   readonly runDir: string;
   readonly runId: string;
-  readonly arm: ArmId;
+  readonly arm: AnyArmId;
   readonly runs: string;
   readonly timeoutSeconds: number;
   readonly out: string;
@@ -106,7 +106,7 @@ function parseArgs(args: readonly string[]): Plan {
     );
   }
   const arm = need('--arm');
-  if (!isArmId(arm)) throw new Error('--arm names an arm that is not known');
+  if (!isAnyArmId(arm)) throw new Error('--arm names an arm that is not known');
   const timeout = need('--timeout');
   if (!/^[1-9][0-9]{0,6}$/.test(timeout)) throw new Error('--timeout must be a whole number of seconds');
   return {
@@ -128,7 +128,7 @@ function decode(bytes: Uint8Array, what: string): string {
 }
 
 /** The ids of the arm's runs that score-prep marked for scoring, in file order. */
-function submittedOf(text: string, arm: ArmId): string[] {
+function submittedOf(text: string, arm: AnyArmId): string[] {
   const ids: string[] = [];
   text.split('\n').forEach((line, index) => {
     const row = line.endsWith('\r') ? line.slice(0, -1) : line;

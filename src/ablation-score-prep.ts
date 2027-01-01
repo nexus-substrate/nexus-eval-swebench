@@ -18,8 +18,8 @@ import { basename, dirname, join, sep } from 'node:path';
 import { parseInstances } from './ablation-cli.js';
 import { jsonLine } from './ablation-record.js';
 import { MAX_OUTCOMES_BYTES, PRE_SCORE_STATES, rebuildFromOutcomes } from './ablation-scoring.js';
-import { ARM_IDS, isArmId } from './arms.js';
-import type { ArmId } from './arms.js';
+import { ALL_ARM_IDS, isAnyArmId } from './arms.js';
+import type { AnyArmId } from './arms.js';
 
 export const SCORE_PREP_HELP = `nexus-eval-ablation-score-prep: get a batch's results ready for scoring
 
@@ -28,7 +28,7 @@ Usage:
                                  (--expect-outcomes-sha256 <hex> | --no-fingerprint)
 
   --instances <file>   The task file the batch was run with. Your own copy, not one from the results.
-  --arms <list>        The arms the batch was run with. Comma-separated: ${ARM_IDS.join(', ')}.
+  --arms <list>        The arms the batch was run with. Comma-separated: ${ALL_ARM_IDS.join(', ')}.
   --results <dir>      The batch's output directory, as brought out. Only outcomes.jsonl is read.
   --out <new dir>      Where to write. It must not exist, and must be apart from --results.
   --expect-outcomes-sha256 <hex>
@@ -63,7 +63,7 @@ export interface ScorePrepDeps {
 
 interface Plan {
   readonly instances: string;
-  readonly arms: readonly ArmId[];
+  readonly arms: readonly AnyArmId[];
   readonly results: string;
   readonly out: string;
   readonly expectSha256: string | undefined;
@@ -98,7 +98,7 @@ function parseArgs(args: readonly string[]): Plan {
   };
   const instances = need('--instances');
   const names = need('--arms').split(',');
-  const arms = names.filter(isArmId);
+  const arms = names.filter(isAnyArmId);
   if (arms.length !== names.length) throw new Error('--arms names an arm that is not known');
   if (new Set(arms).size !== arms.length) throw new Error('--arms names an arm twice');
   const results = need('--results');
@@ -158,10 +158,28 @@ export async function runScorePrepCli(args: readonly string[], deps: ScorePrepDe
   const states = Object.fromEntries(
     PRE_SCORE_STATES.map((state) => [state, rebuilt.runs.filter((run) => run.state === state).length]),
   );
+  // By arm as well: an arm that refused tasks the others ran must show it, since the arms are
+  // then only comparable on the tasks none of them refused.
+  const statesByArm = Object.fromEntries(
+    plan.arms.map((arm) => [
+      arm,
+      Object.fromEntries(
+        PRE_SCORE_STATES.map((state) => [
+          state,
+          rebuilt.runs.filter((run) => run.arm === arm && run.state === state).length,
+        ]),
+      ),
+    ]),
+  );
+  const refusedInstances = [
+    ...new Set(rebuilt.runs.filter((run) => run.state === 'refused').map((run) => run.instanceId)),
+  ];
   const summary = {
     outcomesSha256: rebuilt.outcomesSha256,
     fingerprintChecked: rebuilt.fingerprintChecked,
     states,
+    statesByArm,
+    refusedInstances,
     faultCount: rebuilt.faultCount,
     faults: rebuilt.faults,
   };
@@ -192,6 +210,13 @@ export async function runScorePrepCli(args: readonly string[], deps: ScorePrepDe
   if (rebuilt.faultCount > 0) {
     deps.write(
       `${String(rebuilt.faultCount)} line(s) could not be tied to a run of the batch; see summary.json\n`,
+    );
+  }
+  if (refusedInstances.length > 0) {
+    const perArm = plan.arms.map((arm) => `${arm} ${String(statesByArm[arm]?.['refused'] ?? 0)}`).join(', ');
+    deps.write(
+      `refused: ${perArm}. ${String(refusedInstances.length)} instance(s) were refused in at least one arm; ` +
+        'compare arms only on the others (refusedInstances in summary.json)\n',
     );
   }
   const unscored = states['unscored'] ?? 0;

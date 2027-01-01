@@ -6,6 +6,7 @@ import type { DevPipelineStages, PipelineTask } from 'nexus-agents';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  ALL_ARM_IDS,
   ARM_IDS,
   MEASUREMENT_ONLY,
   MAX_WRITE_NAME_CHARS,
@@ -68,13 +69,14 @@ const build = (
 ) => buildOneTaskArm(id, real, MEASUREMENT_ONLY, { writePaths });
 
 describe('one-task arm ids', () => {
-  it('names three arms, none of which the batch command accepts yet', () => {
+  it('names three arms, apart from the four that stub a stage', () => {
     expect(ONE_TASK_ARM_IDS).toEqual(['minus-decompose', 'worker-verifier', 'single-shot']);
     for (const id of ONE_TASK_ARM_IDS) {
       expect(isOneTaskArmId(id)).toBe(true);
       expect(isArmId(id), id).toBe(false);
       expect((ARM_IDS as readonly string[]).includes(id), id).toBe(false);
     }
+    expect(ALL_ARM_IDS).toEqual([...ARM_IDS, ...ONE_TASK_ARM_IDS]);
     expect(isOneTaskArmId('full')).toBe(false);
     expect(isOneTaskArmId('toString')).toBe(false);
   });

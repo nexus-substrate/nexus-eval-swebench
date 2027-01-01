@@ -299,7 +299,11 @@ describe('runScoreReadCli', () => {
     const w = world();
     await expect(runScoreReadCli(swap('--run-id', '../r'), w.deps)).rejects.toThrow(/--run-id/);
     await expect(runScoreReadCli(swap('--run-id', '.r'), w.deps)).rejects.toThrow(/--run-id/);
-    await expect(runScoreReadCli(swap('--arm', 'single-shot'), w.deps)).rejects.toThrow(/arm/);
+    await expect(runScoreReadCli(swap('--arm', 'minus-all'), w.deps)).rejects.toThrow(/not known/);
+    // A one-task arm is a known arm: it gets as far as the runs file, which here names no run of it.
+    await expect(runScoreReadCli(swap('--arm', 'single-shot'), w.deps)).rejects.toThrow(
+      /marks no run of this arm/,
+    );
     for (const bad of ['0', '-1', '1.5', '1e3', '18000000000']) {
       await expect(runScoreReadCli(swap('--timeout', bad), w.deps), bad).rejects.toThrow(
         /--timeout|needs a value/,

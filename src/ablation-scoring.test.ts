@@ -11,7 +11,7 @@ import {
   rebuildFromOutcomes,
 } from './ablation-scoring.js';
 import type { RebuildInput } from './ablation-scoring.js';
-import type { ArmId } from './arms.js';
+import type { AnyArmId as ArmId } from './arms.js';
 
 const sha = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');
 const bytes = (text: string): Uint8Array => Buffer.from(text, 'utf8');
@@ -88,10 +88,64 @@ describe('rebuildFromOutcomes', () => {
         patchStatus: 'base_mismatch',
         patchBytes: 'unmeasured',
         errorStage: 'none',
+        refusedFor: 'unmeasured',
         planStatus: 'unmeasured',
         durationMs: 'unmeasured',
       },
     ]);
+  });
+
+  it('marks a refused run as refused, not as an empty patch, and carries the reason', () => {
+    const refused = { patchStatus: 'unmeasured', errorStage: 'refused', refusedFor: 'too_many_write_paths' };
+    const out = rebuild(line('a__a-1', 'single-shot', '', refused) + line('a__a-1', 'full', ''), {
+      instances: ['a__a-1'],
+      arms: ['full', 'single-shot'],
+    });
+    expect(state(out, 'a__a-1', 'single-shot')).toEqual({
+      instanceId: 'a__a-1',
+      arm: 'single-shot',
+      state: 'refused',
+    });
+    expect(state(out, 'a__a-1', 'full')?.state).toBe('empty_patch');
+    expect(out.predictions.get('single-shot')).toBe('');
+    expect(recordsOf(out)[0]).toMatchObject({
+      preScore: 'refused',
+      errorStage: 'refused',
+      refusedFor: 'too_many_write_paths',
+    });
+  });
+
+  it('does not score a line that says it was refused and carries a patch', () => {
+    const out = rebuild(line('a__a-1', 'full', 'p', { patchStatus: 'changes', errorStage: 'refused' }));
+    expect(state(out, 'a__a-1', 'full')).toMatchObject({ state: 'unscored', reason: /refused/ });
+    expect(out.predictions.get('full')).toBe('');
+  });
+
+  it('carries a reason for a refusal only from the list', () => {
+    const out = rebuild(
+      line('a__a-1', 'full', '', { errorStage: 'refused', refusedFor: 'SECRET-MARK' }) +
+        line('b__b-2', 'full', '', { errorStage: 'refused' }),
+    );
+    expect(out.records).not.toContain('SECRET-MARK');
+    expect(recordsOf(out).map((record) => record['refusedFor'])).toEqual(['unmeasured', 'unmeasured']);
+    expect(state(out, 'b__b-2', 'full')?.state).toBe('refused');
+  });
+
+  it('takes the one-task arms, and sends their patches to scoring under their own names', () => {
+    const arms: ArmId[] = ['minus-decompose', 'worker-verifier', 'single-shot'];
+    const out = rebuild(arms.map((arm) => line('a__a-1', arm, `p-${arm}`)).join(''), {
+      instances: ['a__a-1'],
+      arms,
+    });
+    expect(out.runs.map((run) => run.state)).toEqual(['to_score', 'to_score', 'to_score']);
+    for (const arm of arms) {
+      expect(JSON.parse(out.predictions.get(arm) ?? '{}')).toEqual({
+        instance_id: 'a__a-1',
+        model_name_or_path: armModelName(arm),
+        model_patch: `p-${arm}`,
+      });
+    }
+    expect(new Set(arms.map(armModelName)).size).toBe(3);
   });
 
   it('keeps a bad line as unscored with its reason, and keeps its record', () => {
@@ -318,6 +372,7 @@ describe('rebuildFromOutcomes', () => {
         patchStatus: 'changes',
         patchBytes: 1,
         errorStage: 'none',
+        refusedFor: 'unmeasured',
         planStatus: 'approved',
         durationMs: 1234,
         secret: 'SECRET-MARK',
@@ -341,6 +396,7 @@ describe('rebuildFromOutcomes', () => {
         patchStatus: 'changes',
         patchBytes: 1,
         errorStage: 'none',
+        refusedFor: 'unmeasured',
         planStatus: 'approved',
         durationMs: 1234,
       },
@@ -351,6 +407,7 @@ describe('rebuildFromOutcomes', () => {
         patchStatus: 'unmeasured',
         patchBytes: 'unmeasured',
         errorStage: 'unmeasured',
+        refusedFor: 'unmeasured',
         planStatus: 'unmeasured',
         durationMs: 'unmeasured',
       },
@@ -370,7 +427,7 @@ describe('rebuildFromOutcomes', () => {
 
 describe('verdicts', () => {
   it('names every state a run can be in before scoring, and every verdict after', () => {
-    expect(PRE_SCORE_STATES).toEqual(['to_score', 'empty_patch', 'unscored', 'not_run']);
+    expect(PRE_SCORE_STATES).toEqual(['to_score', 'empty_patch', 'refused', 'unscored', 'not_run']);
     expect(SCORE_VERDICTS).toEqual([
       'resolved',
       'unresolved',
@@ -379,6 +436,7 @@ describe('verdicts', () => {
       'timeout',
       'error',
       'unusable_task',
+      'refused',
       'unscored',
       'not_run',
     ]);

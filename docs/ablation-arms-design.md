@@ -2,10 +2,9 @@
 
 **Status: a plan, with two of its three open choices answered on 2027-01-01
 (see the end); the time limit is open. The three arms are built in
-`src/arms.ts` (`buildOneTaskArm`, `writePathsOf`) with tests on fake stages, and
-not reachable from any command: the batch command and the scoring commands
-still accept only the four older arms. Underneath them the process runner can
-now run one. Before any agent starts, the parent process lists the checkout's
+`src/arms.ts` (`buildOneTaskArm`, `writePathsOf`) with tests on fake stages. The batch command and the scoring commands accept
+their names beside the four older arms, and the process runner can run one.
+None has run: every test uses a stand-in for the pipeline. Before any agent starts, the parent process lists the checkout's
 top-level names (plain files and directories only; a link is left out),
 works out the write paths, and refuses the run when there is no path or more
 than the limit, recording which of the two it was. A name that is not text is
@@ -178,8 +177,10 @@ recorded as refused, with the reason and the counts, and it has an empty patch
 like a run that produced nothing. A table of results must therefore count
 refusals by arm and compare arms only on the tasks that ran in all of them;
 otherwise a one-task arm is marked down for tasks it was never given. The
-scoring preparation does not do this yet: it treats a refused line as an empty
-patch.
+scoring preparation marks such a run `refused`, apart from `empty_patch`,
+counts the states by arm, and lists the instances refused in any arm
+(`refusedInstances` in its summary). It does not make the table: whoever does
+must leave those instances out of every arm's total.
 
 The names that are taken go into the implement stage's prompt as they are,
 spaces and punctuation included, and a repository chooses its own names. They

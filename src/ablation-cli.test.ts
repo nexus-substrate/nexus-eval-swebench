@@ -170,6 +170,15 @@ describe('parseAblationArgs', () => {
     expect(asked).toEqual([resolve('in.jsonl')]);
   });
 
+  it('takes the one-task arms by name', () => {
+    const plan = parse([
+      ...ARGS.slice(0, 3),
+      'full,single-shot,worker-verifier,minus-decompose',
+      ...ARGS.slice(4),
+    ]);
+    expect(plan).toMatchObject({ arms: ['full', 'single-shot', 'worker-verifier', 'minus-decompose'] });
+  });
+
   it('returns help when asked', () => {
     expect(parse(['--help'])).toBe('help');
   });

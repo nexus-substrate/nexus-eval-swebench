@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto';
 
 import {
   ERROR_STAGES,
+  REFUSAL_REASONS,
   MAX_PATCH_BYTES,
   PATCH_STATUSES,
   UNMEASURED,
@@ -28,11 +29,16 @@ import {
   assertInstanceId,
   jsonLine,
 } from './ablation-record.js';
-import { isArmId } from './arms.js';
-import type { ArmId } from './arms.js';
+import { isAnyArmId } from './arms.js';
+import type { AnyArmId } from './arms.js';
 
 /** Where a run stands before anything is scored. */
-export const PRE_SCORE_STATES = ['to_score', 'empty_patch', 'unscored', 'not_run'] as const;
+/**
+ * `refused` is a run the harness would not start on its checkout. It has no
+ * patch, and it is not an empty patch: the arm was never given the task. A
+ * table compares arms only on the tasks none of them refused.
+ */
+export const PRE_SCORE_STATES = ['to_score', 'empty_patch', 'refused', 'unscored', 'not_run'] as const;
 export type PreScoreState = (typeof PRE_SCORE_STATES)[number];
 
 /**
@@ -48,6 +54,7 @@ export const SCORE_VERDICTS = [
   'timeout',
   'error',
   'unusable_task',
+  'refused',
   'unscored',
   'not_run',
 ] as const;
@@ -65,7 +72,7 @@ export const MAX_FAULTS_LISTED = 100;
 
 export interface RebuildInput {
   readonly instances: readonly string[];
-  readonly arms: readonly ArmId[];
+  readonly arms: readonly AnyArmId[];
   /** Lower-case SHA-256 of the file's bytes. When given, a file with another is not read. */
   readonly expectSha256?: string;
   readonly maxBytes?: number;
@@ -73,7 +80,7 @@ export interface RebuildInput {
 
 export interface RunState {
   readonly instanceId: string;
-  readonly arm: ArmId;
+  readonly arm: AnyArmId;
   readonly state: PreScoreState;
   /** Why a run is unscored. Fixed text from this module, never text from the file. */
   readonly reason?: string;
@@ -90,7 +97,7 @@ export interface Rebuilt {
   /** One entry per run of the batch: arms in batch order, instances in batch order within each. */
   readonly runs: readonly RunState[];
   /** Predictions to score, one JSON object per line, by arm. An arm with none has the empty string. */
-  readonly predictions: ReadonlyMap<ArmId, string>;
+  readonly predictions: ReadonlyMap<AnyArmId, string>;
   /**
    * A short record per run that has a line, one per line, in the order first
    * seen. Each holds the run, and a few fields of the record found that passed
@@ -120,7 +127,8 @@ function assertLayout(input: RebuildInput): void {
   if (input.instances.length === 0) throw new Error('a batch needs at least one instance');
   if (input.arms.length === 0) throw new Error('a batch needs at least one arm');
   for (const id of input.instances) assertInstanceId(id);
-  for (const arm of input.arms) if (!isArmId(arm)) throw new Error('a batch names an arm that is not known');
+  for (const arm of input.arms)
+    if (!isAnyArmId(arm)) throw new Error('a batch names an arm that is not known');
   if (new Set(input.instances).size !== input.instances.length)
     throw new Error('an instance is listed twice');
   if (new Set(input.arms).size !== input.arms.length) throw new Error('an arm is listed twice');
@@ -140,13 +148,13 @@ function assertLayout(input: RebuildInput): void {
 }
 
 /** The run a line belongs to, when it names one of the batch. */
-function runOf(parsed: unknown, wanted: ReadonlySet<string>): { instanceId: string; arm: ArmId } | string {
+function runOf(parsed: unknown, wanted: ReadonlySet<string>): { instanceId: string; arm: AnyArmId } | string {
   if (!isObject(parsed)) return 'the line is not an object';
   const record = parsed['record'];
   if (!isObject(record)) return 'the line has no record';
   const instanceId = record['instanceId'];
   const arm = record['arm'];
-  if (typeof instanceId !== 'string' || typeof arm !== 'string' || !isArmId(arm)) {
+  if (typeof instanceId !== 'string' || typeof arm !== 'string' || !isAnyArmId(arm)) {
     return 'the record names no run';
   }
   if (!wanted.has(key(instanceId, arm))) return 'the record names a run that is not in the batch';
@@ -157,7 +165,7 @@ function runOf(parsed: unknown, wanted: ReadonlySet<string>): { instanceId: stri
 function patchOf(
   parsed: Record<string, unknown>,
   instanceId: string,
-  arm: ArmId,
+  arm: AnyArmId,
 ): { patch: string } | string {
   const prediction = parsed['prediction'];
   if (!isObject(prediction)) return 'the line has no prediction';
@@ -183,7 +191,12 @@ const within = (value: unknown, max: number): number | typeof UNMEASURED =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max ? value : UNMEASURED;
 
 /** The few fields of a record carried on, each held to a fixed list or a range. */
-function shortRecord(record: Record<string, unknown>, instanceId: string, arm: ArmId, state: PreScoreState) {
+function shortRecord(
+  record: Record<string, unknown>,
+  instanceId: string,
+  arm: AnyArmId,
+  state: PreScoreState,
+) {
   return {
     instanceId,
     arm,
@@ -192,6 +205,8 @@ function shortRecord(record: Record<string, unknown>, instanceId: string, arm: A
     // A record of an oversize patch gives the size that was over the limit.
     patchBytes: within(record['patchBytes'], Number.MAX_SAFE_INTEGER),
     errorStage: oneOf(record['errorStage'], ERROR_STAGES),
+    // Unmeasured too for a record written before the field existed.
+    refusedFor: oneOf(record['refusedFor'], REFUSAL_REASONS),
     planStatus: oneOf(record['planStatus'], PLAN_STATUSES),
     durationMs: within(record['durationMs'], MAX_DURATION_MS),
   };
@@ -284,6 +299,18 @@ export function rebuildFromOutcomes(bytes: Uint8Array, input: RebuildInput): Reb
     const patch = patchOf(line, run.instanceId, run.arm);
     if (typeof patch === 'string') {
       found.set(id, { state: 'unscored', reason: patch, record });
+    } else if (record['errorStage'] === 'refused') {
+      // The harness refuses before any agent starts, so a refused run has no patch to carry.
+      found.set(
+        id,
+        patch.patch === ''
+          ? { state: 'refused', record }
+          : {
+              state: 'unscored',
+              reason: 'the record says the run was refused, and the line carries a patch',
+              record,
+            },
+      );
     } else if (patch.patch === '') {
       found.set(id, { state: 'empty_patch', record });
     } else if (record['patchStatus'] !== 'changes') {
@@ -314,10 +341,10 @@ export function rebuildFromOutcomes(bytes: Uint8Array, input: RebuildInput): Reb
     }),
   );
   // A Map keeps the order lines were first seen in, and an arm name is never a property name here.
-  const predictions = new Map<ArmId, string>(input.arms.map((arm) => [arm, '']));
+  const predictions = new Map<AnyArmId, string>(input.arms.map((arm) => [arm, '']));
   let records = '';
   for (const [id, hit] of found) {
-    const [arm, instanceId] = id.split('\u0000') as [ArmId, string];
+    const [arm, instanceId] = id.split('\u0000') as [AnyArmId, string];
     if (hit.prediction !== undefined) predictions.set(arm, (predictions.get(arm) ?? '') + hit.prediction);
     records += jsonLine(shortRecord(hit.record, instanceId, arm, hit.state));
   }

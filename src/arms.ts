@@ -23,7 +23,7 @@
 
 import type { DevPipelineStages, PipelineTask } from 'nexus-agents';
 
-/** The arms a batch can run. The one-task arms further down are not among them. */
+/** The arms that stub one stage or none. A batch can also run the one-task arms further down: see ALL_ARM_IDS. */
 export const ARM_IDS = ['full', 'minus-research', 'minus-vote', 'minus-qa'] as const;
 export type ArmId = (typeof ARM_IDS)[number];
 
@@ -129,8 +129,7 @@ export function buildAblationArm(id: ArmId, real: DevPipelineStages, ack: typeof
 // ---------------------------------------------------------------------------
 // One-task arms. See docs/ablation-arms-design.md.
 //
-// The process runner can run these, and a record can describe them, but no
-// command accepts them, and none has run.
+// The commands accept these, and a record can describe them. None has run.
 // ---------------------------------------------------------------------------
 
 /**
@@ -301,6 +300,9 @@ export function buildOneTaskArm(
 
 /** Every arm this module can build: the arms a batch can run, and the one-task arms. */
 export type AnyArmId = ArmId | OneTaskArmId;
+
+/** Every arm a command accepts: the four that stub a stage, then the one-task arms. */
+export const ALL_ARM_IDS: readonly AnyArmId[] = [...ARM_IDS, ...ONE_TASK_ARM_IDS];
 
 export function isAnyArmId(value: string): value is AnyArmId {
   return isArmId(value) || isOneTaskArmId(value);
