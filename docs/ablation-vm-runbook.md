@@ -340,6 +340,8 @@ The output directory must not exist yet. It prints how many runs are `to_score`,
 `empty_patch`, `refused`, `unscored` and `not_run`, and when any run was refused,
 how many per arm. `summary.json` has the counts by arm and the instances refused
 in any arm; arms are compared only on the other instances.
+Exit 0 does not mean no run was refused, and the list is what the results file claims, not a
+measurement.
 
 - Exit 0: every line was used. Some runs may still be `not_run`, when the batch
   did not finish them; the printed counts say how many.

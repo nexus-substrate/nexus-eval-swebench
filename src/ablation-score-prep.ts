@@ -39,6 +39,9 @@ Usage:
 Writes predictions-<arm>.jsonl, records.jsonl, runs.jsonl and summary.json.
 Exit 0: every line was used and at least one run has a line.
 Exit 3: written, but a line was a fault, a run is unscored, or no run has a line.
+Exit 0 does not say the arms can be compared: a run the harness refused to start is counted,
+not an error, and the instances refused in any arm (refusedInstances in summary.json) must be
+left out of every arm's total. That list is what the run machine's file claims, not a measurement.
 Exit 2: refused or failed. A failure while writing leaves --out incomplete, and says so.
 It scores nothing and calls no model.
 `;

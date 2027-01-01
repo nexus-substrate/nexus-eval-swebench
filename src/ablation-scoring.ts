@@ -29,7 +29,7 @@ import {
   assertInstanceId,
   jsonLine,
 } from './ablation-record.js';
-import { isAnyArmId } from './arms.js';
+import { isAnyArmId, isOneTaskArmId } from './arms.js';
 import type { AnyArmId } from './arms.js';
 
 /** Where a run stands before anything is scored. */
@@ -205,11 +205,37 @@ function shortRecord(
     // A record of an oversize patch gives the size that was over the limit.
     patchBytes: within(record['patchBytes'], Number.MAX_SAFE_INTEGER),
     errorStage: oneOf(record['errorStage'], ERROR_STAGES),
-    // Unmeasured too for a record written before the field existed.
-    refusedFor: oneOf(record['refusedFor'], REFUSAL_REASONS),
+    // Carried only for a run taken as refused, so a record never gives a reason beside another state.
+    refusedFor: state === 'refused' ? oneOf(record['refusedFor'], REFUSAL_REASONS) : UNMEASURED,
     planStatus: oneOf(record['planStatus'], PLAN_STATUSES),
     durationMs: within(record['durationMs'], MAX_DURATION_MS),
   };
+}
+
+/**
+ * Why a line that says its run was refused is not taken as a refusal, if it is
+ * not. A refusal takes its instance out of the comparison between arms, so a
+ * line earns it only by reading as the harness writes one. That is a check of
+ * shape: a line forged to this shape cannot be told from a real one here.
+ */
+function refusalFault(record: Record<string, unknown>, arm: AnyArmId, patch: string): string | undefined {
+  if (patch !== '') return 'the record says the run was refused, and the line carries a patch';
+  const reason = record['refusedFor'];
+  if (typeof reason !== 'string' || !(REFUSAL_REASONS as readonly string[]).includes(reason)) {
+    return 'the record says the run was refused and gives no reason from the list';
+  }
+  // Only a one-task arm is given write paths, so only one can be refused over them.
+  if (reason !== 'agent_settings' && !isOneTaskArmId(arm)) {
+    return 'the record gives a reason for the refusal that its arm cannot have';
+  }
+  if (
+    record['patchStatus'] !== 'error' ||
+    record['patchBytes'] !== 0 ||
+    record['planStatus'] !== UNMEASURED
+  ) {
+    return 'the record says the run was refused, and the rest of it says the run went on';
+  }
+  return undefined;
 }
 
 interface Found {
@@ -300,16 +326,10 @@ export function rebuildFromOutcomes(bytes: Uint8Array, input: RebuildInput): Reb
     if (typeof patch === 'string') {
       found.set(id, { state: 'unscored', reason: patch, record });
     } else if (record['errorStage'] === 'refused') {
-      // The harness refuses before any agent starts, so a refused run has no patch to carry.
+      const wrong = refusalFault(record, run.arm, patch.patch);
       found.set(
         id,
-        patch.patch === ''
-          ? { state: 'refused', record }
-          : {
-              state: 'unscored',
-              reason: 'the record says the run was refused, and the line carries a patch',
-              record,
-            },
+        wrong === undefined ? { state: 'refused', record } : { state: 'unscored', reason: wrong, record },
       );
     } else if (patch.patch === '') {
       found.set(id, { state: 'empty_patch', record });

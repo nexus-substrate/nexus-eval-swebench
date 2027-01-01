@@ -148,6 +148,9 @@ describe('runScorePrepCli', () => {
       record: {
         instanceId: 'b__b-2',
         arm: 'single-shot',
+        patchStatus: 'error',
+        patchBytes: 0,
+        planStatus: 'unmeasured',
         errorStage: 'refused',
         refusedFor: 'no_write_path',
       },

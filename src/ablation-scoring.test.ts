@@ -24,6 +24,15 @@ function line(instanceId: string, arm: ArmId, patch: string, record: Record<stri
   })}\n`;
 }
 
+/** A refusal as the harness records one. */
+const REFUSED = {
+  patchStatus: 'error',
+  patchBytes: 0,
+  planStatus: 'unmeasured',
+  errorStage: 'refused',
+  refusedFor: 'agent_settings',
+} as const;
+
 const batch: RebuildInput = { instances: ['a__a-1', 'b__b-2'], arms: ['full', 'minus-qa'] };
 const rebuild = (text: string, input: RebuildInput = batch) => rebuildFromOutcomes(bytes(text), input);
 const state = (out: ReturnType<typeof rebuildFromOutcomes>, instanceId: string, arm: string) =>
@@ -96,7 +105,7 @@ describe('rebuildFromOutcomes', () => {
   });
 
   it('marks a refused run as refused, not as an empty patch, and carries the reason', () => {
-    const refused = { patchStatus: 'unmeasured', errorStage: 'refused', refusedFor: 'too_many_write_paths' };
+    const refused = { ...REFUSED, refusedFor: 'too_many_write_paths' };
     const out = rebuild(line('a__a-1', 'single-shot', '', refused) + line('a__a-1', 'full', ''), {
       instances: ['a__a-1'],
       arms: ['full', 'single-shot'],
@@ -115,20 +124,43 @@ describe('rebuildFromOutcomes', () => {
     });
   });
 
-  it('does not score a line that says it was refused and carries a patch', () => {
-    const out = rebuild(line('a__a-1', 'full', 'p', { patchStatus: 'changes', errorStage: 'refused' }));
-    expect(state(out, 'a__a-1', 'full')).toMatchObject({ state: 'unscored', reason: /refused/ });
-    expect(out.predictions.get('full')).toBe('');
+  it.each([
+    ['carries a patch', 'p', { ...REFUSED, patchStatus: 'changes' }, 'full', /carries a patch/],
+    ['gives no reason', '', { ...REFUSED, refusedFor: undefined }, 'full', /no reason from the list/],
+    ['gives a reason not on the list', '', { ...REFUSED, refusedFor: 'SECRET-MARK' }, 'full', /no reason/],
+    [
+      'gives a write-path reason on an arm with no write paths',
+      '',
+      { ...REFUSED, refusedFor: 'no_write_path' },
+      'full',
+      /its arm cannot have/,
+    ],
+    ['says it produced a patch', '', { ...REFUSED, patchStatus: 'changes' }, 'full', /went on/],
+    ['says it produced no changes', '', { ...REFUSED, patchStatus: 'no_changes' }, 'full', /went on/],
+    ['gives a patch size', '', { ...REFUSED, patchBytes: 999 }, 'full', /went on/],
+    ['has a plan', '', { ...REFUSED, planStatus: 'approved' }, 'full', /went on/],
+  ] as const)('does not take a refusal from a line that %s', (_name, patch, record, arm, reason) => {
+    const out = rebuild(line('a__a-1', arm, patch, record));
+    expect(state(out, 'a__a-1', arm)).toMatchObject({ state: 'unscored', reason });
+    expect(out.predictions.get(arm)).toBe('');
+    expect(out.records).not.toContain('SECRET-MARK');
+    expect(recordsOf(out)[0]?.['refusedFor']).toBe('unmeasured');
   });
 
-  it('carries a reason for a refusal only from the list', () => {
+  it('takes a refusal over agent settings on any arm, and one over write paths on a one-task arm', () => {
     const out = rebuild(
-      line('a__a-1', 'full', '', { errorStage: 'refused', refusedFor: 'SECRET-MARK' }) +
-        line('b__b-2', 'full', '', { errorStage: 'refused' }),
+      line('a__a-1', 'full', '', REFUSED) +
+        line('a__a-1', 'single-shot', '', { ...REFUSED, refusedFor: 'no_write_path' }),
+      { instances: ['a__a-1'], arms: ['full', 'single-shot'] },
     );
-    expect(out.records).not.toContain('SECRET-MARK');
-    expect(recordsOf(out).map((record) => record['refusedFor'])).toEqual(['unmeasured', 'unmeasured']);
-    expect(state(out, 'b__b-2', 'full')?.state).toBe('refused');
+    expect(out.runs.map((run) => run.state)).toEqual(['refused', 'refused']);
+    expect(recordsOf(out).map((record) => record['refusedFor'])).toEqual(['agent_settings', 'no_write_path']);
+  });
+
+  it('gives no reason for a refusal beside any other state', () => {
+    const out = rebuild(line('a__a-1', 'full', 'p', { refusedFor: 'no_write_path', errorStage: 'none' }));
+    expect(state(out, 'a__a-1', 'full')?.state).toBe('to_score');
+    expect(recordsOf(out)[0]?.['refusedFor']).toBe('unmeasured');
   });
 
   it('takes the one-task arms, and sends their patches to scoring under their own names', () => {
