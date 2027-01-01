@@ -47,7 +47,7 @@ export interface CloneConfig {
   /** Directory that holds the scratch checkouts. Refused when it is inside a repository. */
   readonly workRoot: string;
   /** Where to clone a repository from. Defaults to its GitHub address. */
-  readonly cloneSource?: (repo: string) => string;
+  readonly cloneSource?: (repo: string, baseCommit: string) => string;
   /** Allows a clone from a local path. For tests with a fixture repository only. */
   readonly allowLocalSource?: boolean;
   /** Limit for each git command, in milliseconds. Defaults to ten minutes. */
@@ -105,6 +105,8 @@ export function gitEnv(options: GitEnvOptions = {}): NodeJS.ProcessEnv {
     GIT_TERMINAL_PROMPT: '0',
     GIT_ASKPASS: '',
     GIT_ALLOW_PROTOCOL: options.allowLocalSource === true ? 'https:file' : 'https',
+    // A repository must never fetch missing objects by itself from an address its own configuration names.
+    GIT_NO_LAZY_FETCH: '1',
     ...(options.ceiling !== undefined ? { GIT_CEILING_DIRECTORIES: options.ceiling } : {}),
     LC_ALL: 'C',
   };
@@ -116,7 +118,7 @@ const MAX_OUTPUT_BYTES = 1024 * 1024;
  * Runs git in its own process group, so that a timeout stops its helpers too.
  * The error carries the subcommand only: git's own message can hold paths.
  */
-function runGit(
+export function runGit(
   cwd: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
@@ -165,7 +167,7 @@ function runGit(
   });
 }
 
-function githubSource(repo: string): string {
+export function githubSource(repo: string): string {
   return `https://github.com/${repo}.git`;
 }
 
@@ -177,6 +179,18 @@ export function pickSettings(settings: StageSettings | undefined): StageSettings
     ...(votingStrategy !== undefined ? { votingStrategy } : {}),
     ...(budget !== undefined ? { budget } : {}),
   };
+}
+
+/**
+ * Arguments for a fetch from a local directory. Git refuses a repository owned
+ * by another user, which is how a read-only mirror is best kept, and the local
+ * transport drops the usual ways of naming it safe. So the serving side is
+ * told, for this one exact path.
+ */
+export function localSourceArgs(source: string, allowed: boolean): string[] {
+  if (!allowed || !source.startsWith('/')) return [];
+  const quoted = `'${source.replaceAll("'", "'\\''")}'`;
+  return [`--upload-pack=git -c safe.directory=${quoted} upload-pack`];
 }
 
 /** Refuses an instance whose id, repository or base commit is not in the expected form. */
@@ -236,6 +250,7 @@ export function createClone(config: CloneConfig): CloneInstance {
 
     await assertOutsideRepository(config.workRoot, timeout);
     await mkdir(config.workRoot, { recursive: true });
+    const from = source(repo, baseCommit);
     const directory = await mkdtemp(join(parent ?? config.workRoot, `${instanceId}-`));
     const remove = (): Promise<void> => rm(directory, { recursive: true, force: true });
     try {
@@ -252,8 +267,9 @@ export function createClone(config: CloneConfig): CloneInstance {
         '--depth=1',
         '--no-tags',
         '--no-recurse-submodules',
+        ...localSourceArgs(from, config.allowLocalSource === true),
         '--',
-        source(repo),
+        from,
         baseCommit,
       ]);
       await git(directory, [
