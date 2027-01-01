@@ -21,7 +21,8 @@
     "nexus-eval-ablation-score-prep": "dist/ablation-score-prep-main.js",
     "nexus-eval-ablation-score-read": "dist/ablation-score-read-main.js",
     "nexus-eval-ablation-score-rows": "dist/ablation-score-rows-main.js",
-    "nexus-eval-ablation-score-table": "dist/ablation-score-table-main.js"
+    "nexus-eval-ablation-score-table": "dist/ablation-score-table-main.js",
+    "nexus-eval-ablation-score-usable": "dist/ablation-score-usable-main.js"
   },
   "scripts": {
     "build": "tsc",
