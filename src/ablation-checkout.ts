@@ -34,18 +34,29 @@ import type { InstanceCheckout, PreparedInstance } from './ablation-runner.js';
 /** The stage settings a caller may choose. The directory is set here, never by the caller. */
 export type StageSettings = Pick<AgentExecutorConfig, 'quickMode' | 'votingStrategy' | 'budget'>;
 
-export interface CheckoutConfig {
+/** What cloning needs. Building stages is separate, so a child process can do it. */
+export interface CloneConfig {
   /** Directory that holds the scratch checkouts. Refused when it is inside a repository. */
   readonly workRoot: string;
   /** Where to clone a repository from. Defaults to its GitHub address. */
   readonly cloneSource?: (repo: string) => string;
   /** Allows a clone from a local path. For tests with a fixture repository only. */
   readonly allowLocalSource?: boolean;
+  /** Limit for each git command, in milliseconds. Defaults to ten minutes. */
+  readonly gitTimeoutMs?: number;
+}
+
+export interface CheckoutConfig extends CloneConfig {
   /** `createAgentStages` in a real run. */
   readonly buildStages: (config: AgentExecutorConfig) => DevPipelineStages;
   readonly stageSettings?: StageSettings;
-  /** Limit for each git command, in milliseconds. Defaults to ten minutes. */
-  readonly gitTimeoutMs?: number;
+}
+
+/** A repository at its base commit in a directory of its own. */
+export interface ClonedInstance {
+  readonly directory: string;
+  /** Removes the directory. */
+  readonly dispose: () => Promise<void>;
 }
 
 const REPO = /^[\w.-]+\/[\w.-]+$/;
@@ -61,6 +72,14 @@ export interface GitEnvOptions {
   readonly allowLocalSource?: boolean;
 }
 
+/** Keeps only absolute entries, so a directory the process stands in can never supply a program. */
+export function absolutePath(path: string | undefined): string {
+  return (path ?? '')
+    .split(':')
+    .filter((entry) => entry.startsWith('/'))
+    .join(':');
+}
+
 /** Git sees no user or system configuration, no credentials and no prompt. */
 export function gitEnv(options: GitEnvOptions = {}): NodeJS.ProcessEnv {
   const inherited: NodeJS.ProcessEnv = {};
@@ -70,7 +89,7 @@ export function gitEnv(options: GitEnvOptions = {}): NodeJS.ProcessEnv {
   }
   return {
     ...inherited,
-    PATH: process.env['PATH'] ?? '',
+    PATH: absolutePath(process.env['PATH']),
     HOME: '/nonexistent',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
@@ -132,7 +151,7 @@ function githubSource(repo: string): string {
   return `https://github.com/${repo}.git`;
 }
 
-function pickSettings(settings: StageSettings | undefined): StageSettings {
+export function pickSettings(settings: StageSettings | undefined): StageSettings {
   if (settings === undefined) return {};
   const { quickMode, votingStrategy, budget } = settings;
   return {
@@ -142,10 +161,13 @@ function pickSettings(settings: StageSettings | undefined): StageSettings {
   };
 }
 
-/** Returns the `prepare` function the runner takes. */
-export function createCheckout(
-  config: CheckoutConfig,
-): (checkout: InstanceCheckout) => Promise<PreparedInstance> {
+export type CloneInstance = (checkout: InstanceCheckout, parent?: string) => Promise<ClonedInstance>;
+
+/**
+ * Returns a function that clones one instance's repository at its base commit.
+ * The clone goes into a new directory under `parent`, or under the work root.
+ */
+export function createClone(config: CloneConfig): CloneInstance {
   const timeout = config.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
   const source = config.cloneSource ?? githubSource;
 
@@ -162,14 +184,14 @@ export function createCheckout(
     if (inside) throw new Error('work root must not be inside a git repository');
   }
 
-  return async ({ instanceId, repo, baseCommit }) => {
+  return async ({ instanceId, repo, baseCommit }, parent) => {
     assertInstanceId(instanceId);
     if (!REPO.test(repo)) throw new Error('repo must look like owner/name');
     if (!FULL_SHA.test(baseCommit)) throw new Error('base commit must be a full lowercase commit hash');
 
     await mkdir(config.workRoot, { recursive: true });
     await assertOutsideRepository();
-    const directory = await mkdtemp(join(config.workRoot, `${instanceId}-`));
+    const directory = await mkdtemp(join(parent ?? config.workRoot, `${instanceId}-`));
     const remove = (): Promise<void> => rm(directory, { recursive: true, force: true });
     try {
       // No checkout during clone, so the only tree ever written is the base commit.
@@ -199,11 +221,32 @@ export function createCheckout(
       ]);
       const head = await git(directory, ['rev-parse', 'HEAD']);
       if (head !== baseCommit) throw new Error('checkout is not at the base commit');
-      const stages = config.buildStages({ ...pickSettings(config.stageSettings), scanTarget: directory });
-      return { stages, dispose: remove };
+      return { directory, dispose: remove };
     } catch (error) {
       // A failed removal would leave untrusted files behind, so it is reported, not hidden.
       await remove().catch(() => {
+        throw new Error('checkout failed and its directory could not be removed', { cause: error });
+      });
+      throw error;
+    }
+  };
+}
+
+/** Returns the `prepare` function the runner takes: a clone with the stages built on it. */
+export function createCheckout(
+  config: CheckoutConfig,
+): (checkout: InstanceCheckout) => Promise<PreparedInstance> {
+  const clone = createClone(config);
+  return async (checkout) => {
+    const cloned = await clone(checkout);
+    try {
+      const stages = config.buildStages({
+        ...pickSettings(config.stageSettings),
+        scanTarget: cloned.directory,
+      });
+      return { stages, dispose: cloned.dispose };
+    } catch (error) {
+      await cloned.dispose().catch(() => {
         throw new Error('checkout failed and its directory could not be removed', { cause: error });
       });
       throw error;
