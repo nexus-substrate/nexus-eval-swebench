@@ -185,6 +185,10 @@ whose image is missing or whose tests need the network: the network is not
 opened for it. **No agent patch is scored until this step has passed for the
 tasks that remain.**
 
+Write the ids whose reference fix passed into a file now, one per line
+(`~/ablation/pilot-usable.txt`), before any patch is scored, so that no verdict
+can influence the list. S9 reads it.
+
 ## S7. Score one arm at a time
 
 Copy one arm's `predictions-<arm>.jsonl` from `~/ablation/pilot-scoring/` to the
@@ -249,16 +253,23 @@ for a run that was never submitted.
 
 A task that was dropped at S6 but is marked `to_score` in `runs.jsonl` was not
 given to the tool, so it has no files: the reader gives it `error` with a
-fault and exits 3. S9 reports such a task as `unusable_task` instead, because it
-is not in the file of usable ids.
+fault and exits 3. That fault is expected, and S9 reports the task as
+`unusable_task`. Look up every other fault in `read-summary.json` before going
+on: a lost file or an id left out of `--instance_ids` looks like a failed patch.
+
+**Scoring again.** When a fault of the machine spoiled a run, decide before
+looking at any total, and score every arm again on all its tasks, from S7, under
+new run ids. Scoring only the tasks or the arm that did badly gives them another
+try. Keep the discarded run and report that it happened. S9 takes one verdicts
+file per arm.
 
 When the last arm is out, revert the scoring machine to `clean` once more.
 
 ## S9. Join and count, on the laptop
 
-Write the ids whose reference fix passed in S6 into a file, one per line. Any
-other instance is unusable and is left out of every arm. Then give the command
-the verdicts of every arm that had a patch to score:
+Give the command the file of usable ids from S6 and the verdicts of every arm
+that had a patch to score. An instance that is not in the file of usable ids is
+left out of every arm.
 
 ```sh
 node ~/nexus-eval-swebench/dist/ablation-score-table-main.js \
@@ -272,17 +283,26 @@ node ~/nexus-eval-swebench/dist/ablation-score-table-main.js \
 was scored:
 
 - An instance counts only when every arm was measured on it. One that is
-  unusable, or that is `refused`, `unscored` or `not_run` in any arm, is left
-  out of every arm and listed with the reason.
+  unusable, or that is `refused`, `not_started`, `unscored` or `not_run` in any
+  arm, is left out of every arm and listed with the reason.
 - On an instance that counts, anything but `resolved` counts against the arm,
-  `error` included. A patch can cause an error, so leaving errors out would let
-  an arm drop its own failures; a fault of the scoring machine counts against
-  an arm too. Read the errors, printed beside each total, before the totals,
-  and score again after a fault of the machine.
+  an `error` and a run that was cut off included. A patch can cause an error
+  and an arm can run into its time limit, so leaving these out would let an arm
+  drop its own failures.
 
-It prints, for each arm, how many were resolved, refused and in error and which
-stages were stubbed, and for every two arms how they did instance by instance.
-Exit 3 means at least one instance was left out.
+Both rules have a price, and the output shows it:
+
+- Leaving an instance out can take a win from another arm. A batch that was
+  stopped does this, and so could a file altered on the run machine. Read what
+  was left out, and the number of resolved patches that went with it.
+- A machine's fault, or a login or quota that ran out during the batch, counts
+  against an arm like a failure of its own. Runs that were cut off and errors
+  are printed under each total. An arm with many more of them than another is a
+  reason to run the batch again, not a result.
+
+A verdict is counted only with the runs file it was read for. Exit 3 means an
+instance was left out, or a scoring fault counts in a total. For every two arms
+it also prints how they did instance by instance.
 
 ## What this does not give you
 

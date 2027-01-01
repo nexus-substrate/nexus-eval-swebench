@@ -32,13 +32,24 @@ import {
 import { isAnyArmId, isOneTaskArmId } from './arms.js';
 import type { AnyArmId } from './arms.js';
 
-/** Where a run stands before anything is scored. */
 /**
+ * Where a run stands before anything is scored.
+ *
  * `refused` is a run the harness would not start on its checkout. It has no
  * patch, and it is not an empty patch: the arm was never given the task. A
  * table compares arms only on the tasks none of them refused.
+ *
+ * `not_started` is a run whose checkout could not be made, so that no agent
+ * was started: a fault of the run machine or the network, not of the arm.
  */
-export const PRE_SCORE_STATES = ['to_score', 'empty_patch', 'refused', 'unscored', 'not_run'] as const;
+export const PRE_SCORE_STATES = [
+  'to_score',
+  'empty_patch',
+  'refused',
+  'not_started',
+  'unscored',
+  'not_run',
+] as const;
 export type PreScoreState = (typeof PRE_SCORE_STATES)[number];
 
 /**
@@ -55,6 +66,7 @@ export const SCORE_VERDICTS = [
   'error',
   'unusable_task',
   'refused',
+  'not_started',
   'unscored',
   'not_run',
 ] as const;
@@ -84,7 +96,17 @@ export interface RunState {
   readonly state: PreScoreState;
   /** Why a run is unscored. Fixed text from this module, never text from the file. */
   readonly reason?: string;
+  /**
+   * Given for an empty patch of a run that was cut off: its pipeline threw, or
+   * it met the time limit. It counts as the arm's own failure, but a login or a
+   * quota that ran out looks the same, so a table shows these apart.
+   */
+  readonly cutOffBy?: CutOff;
 }
+
+/** The ways a run that was started can end without getting to its end. */
+export const CUT_OFFS = ['pipeline', 'timeout'] as const;
+export type CutOff = (typeof CUT_OFFS)[number];
 
 /** A line that could not be tied to a run of the batch. */
 export interface LineFault {
@@ -228,19 +250,27 @@ function refusalFault(record: Record<string, unknown>, arm: AnyArmId, patch: str
   if (reason !== 'agent_settings' && !isOneTaskArmId(arm)) {
     return 'the record gives a reason for the refusal that its arm cannot have';
   }
-  if (
-    record['patchStatus'] !== 'error' ||
-    record['patchBytes'] !== 0 ||
-    record['planStatus'] !== UNMEASURED
-  ) {
-    return 'the record says the run was refused, and the rest of it says the run went on';
-  }
-  return undefined;
+  return readsAsNeverStarted(record)
+    ? undefined
+    : 'the record says the run was refused, and the rest of it says the run went on';
+}
+
+/** What the harness writes for a run that no agent was started for. */
+const readsAsNeverStarted = (record: Record<string, unknown>): boolean =>
+  record['patchStatus'] === 'error' && record['patchBytes'] === 0 && record['planStatus'] === UNMEASURED;
+
+/** The same check of shape for a line that says the checkout could not be made, which also takes its instance out. */
+function notStartedFault(record: Record<string, unknown>, patch: string): string | undefined {
+  if (patch !== '') return 'the record says the run was not started, and the line carries a patch';
+  return readsAsNeverStarted(record)
+    ? undefined
+    : 'the record says the run was not started, and the rest of it says the run went on';
 }
 
 interface Found {
   state: PreScoreState;
   reason?: string;
+  cutOffBy?: CutOff;
   prediction?: string;
   record: Record<string, unknown>;
 }
@@ -331,8 +361,15 @@ export function rebuildFromOutcomes(bytes: Uint8Array, input: RebuildInput): Reb
         id,
         wrong === undefined ? { state: 'refused', record } : { state: 'unscored', reason: wrong, record },
       );
+    } else if (record['errorStage'] === 'prepare') {
+      const wrong = notStartedFault(record, patch.patch);
+      found.set(
+        id,
+        wrong === undefined ? { state: 'not_started', record } : { state: 'unscored', reason: wrong, record },
+      );
     } else if (patch.patch === '') {
-      found.set(id, { state: 'empty_patch', record });
+      const cutOffBy = CUT_OFFS.find((stage) => stage === record['errorStage']);
+      found.set(id, { state: 'empty_patch', record, ...(cutOffBy === undefined ? {} : { cutOffBy }) });
     } else if (record['patchStatus'] !== 'changes') {
       // The harness gives a patch only to a run it recorded as having changes.
       found.set(id, {
@@ -355,9 +392,13 @@ export function rebuildFromOutcomes(bytes: Uint8Array, input: RebuildInput): Reb
     input.instances.map((instanceId): RunState => {
       const hit = found.get(key(instanceId, arm));
       if (hit === undefined) return { instanceId, arm, state: 'not_run' };
-      return hit.reason === undefined
-        ? { instanceId, arm, state: hit.state }
-        : { instanceId, arm, state: hit.state, reason: hit.reason };
+      return {
+        instanceId,
+        arm,
+        state: hit.state,
+        ...(hit.reason === undefined ? {} : { reason: hit.reason }),
+        ...(hit.cutOffBy === undefined ? {} : { cutOffBy: hit.cutOffBy }),
+      };
     }),
   );
   // A Map keeps the order lines were first seen in, and an arm name is never a property name here.

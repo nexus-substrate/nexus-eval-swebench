@@ -219,7 +219,7 @@ export async function runScorePrepCli(args: readonly string[], deps: ScorePrepDe
     const perArm = plan.arms.map((arm) => `${arm} ${String(statesByArm[arm]?.['refused'] ?? 0)}`).join(', ');
     deps.write(
       `refused: ${perArm}. ${String(refusedInstances.length)} instance(s) were refused in at least one arm; ` +
-        'compare arms only on the others (refusedInstances in summary.json)\n',
+        'the results table leaves them out of every arm (refusedInstances in summary.json)\n',
     );
   }
   const unscored = states['unscored'] ?? 0;

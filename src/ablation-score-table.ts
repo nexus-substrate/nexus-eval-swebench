@@ -4,12 +4,15 @@
  * The rules were fixed before any patch was scored:
  *
  * - An instance is compared only when every arm was measured on it. One that
- *   is refused, unscored or not run in any arm, or whose reference fix did not
- *   pass, is left out of every arm's total, and listed with the reason.
+ *   is refused, not started, unscored or not run in any arm, or whose reference
+ *   fix did not pass, is left out of every arm's total, and listed with the
+ *   reason. That can take a win from another arm, so each arm's resolved
+ *   patches among those left out are counted too.
  * - On a compared instance, anything but `resolved` counts against the arm,
- *   `error` included. A patch can cause an error, so leaving errors out would
- *   let an arm drop its own failures. The cost is that a fault of the scoring
- *   machine counts against an arm too, so errors are shown beside the total.
+ *   `error` and a run that was cut off included. A patch can cause an error,
+ *   and an arm can run into the time limit, so leaving these out would let an
+ *   arm drop its own failures. The cost is that a fault of a machine, or a
+ *   login that ran out, counts against an arm too: they are counted apart.
  *
  * It counts and draws no conclusion: no rate, no interval, no test. A resolved
  * verdict is what the evaluation tool said, and a patch can forge one.
@@ -21,8 +24,8 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
 import { assertInstanceId, jsonLine } from './ablation-record.js';
-import { PRE_SCORE_STATES, SCORE_VERDICTS } from './ablation-scoring.js';
-import type { PreScoreState, ScoreVerdict } from './ablation-scoring.js';
+import { CUT_OFFS, PRE_SCORE_STATES, SCORE_VERDICTS } from './ablation-scoring.js';
+import type { CutOff, PreScoreState, ScoreVerdict } from './ablation-scoring.js';
 import { anyStubbedStagesOf, isAnyArmId } from './arms.js';
 import type { AnyArmId, OneTaskStubbedStage } from './arms.js';
 
@@ -30,12 +33,16 @@ import type { AnyArmId, OneTaskStubbedStage } from './arms.js';
 const READ_VERDICTS = ['resolved', 'unresolved', 'patch_did_not_apply', 'timeout', 'error'] as const;
 type ReadVerdict = (typeof READ_VERDICTS)[number];
 
-/** An outcome that says the arm was not measured on the instance. */
-const NOT_MEASURED: readonly ScoreVerdict[] = ['unusable_task', 'refused', 'unscored', 'not_run'];
+/** The states of a run that say the arm was not measured on the instance. */
+const NOT_MEASURED_STATES = ['refused', 'not_started', 'unscored', 'not_run'] as const;
+/** The outcomes that say so: those, and an instance that cannot be scored for any arm. */
+const NOT_MEASURED: readonly ScoreVerdict[] = ['unusable_task', ...NOT_MEASURED_STATES];
 
 export interface TableInput {
   /** `runs.jsonl`, as score-prep wrote it. */
   readonly runs: string;
+  /** The fingerprint of that file, which score-read wrote beside each verdict. */
+  readonly runsSha256: string;
   /** The `verdicts.jsonl` files score-read wrote, one per arm that had a patch to score. */
   readonly verdicts: readonly string[];
   /** The ids whose reference fix passed on the scoring machine, one per line. Any other is unusable. */
@@ -48,8 +55,22 @@ export interface TableResult {
   readonly outcome: ScoreVerdict;
   /** Whether the instance counts in the totals, which is the same for every arm. */
   readonly compared: boolean;
+  /** Set on an empty patch of a run that did not get to its end. */
+  readonly cutOffBy?: CutOff;
+  /** Set when the files of the scoring run did not add up for this patch. */
+  readonly fault?: true;
   readonly fromPatchWritableLog?: true;
   readonly ungradable?: true;
+}
+
+/** One number for each thing a reader has to see beside a total. */
+export interface Tally {
+  readonly outcomes: Readonly<Record<ScoreVerdict, number>>;
+  readonly cutOffByPipeline: number;
+  readonly cutOffByTimeout: number;
+  readonly faults: number;
+  readonly fromPatchWritableLog: number;
+  readonly ungradable: number;
 }
 
 export interface ArmTotal {
@@ -59,12 +80,12 @@ export interface ArmTotal {
   readonly resolved: number;
   /** The compared instances: the same number for every arm. */
   readonly of: number;
-  /** Over every instance of the batch, compared or not. */
-  readonly refused: number;
-  /** Every outcome over every instance of the batch, compared or not. */
-  readonly outcomes: Readonly<Record<ScoreVerdict, number>>;
-  readonly fromPatchWritableLog: number;
-  readonly ungradable: number;
+  /** Over the compared instances only. */
+  readonly compared: Tally;
+  /** Over every instance of the batch. */
+  readonly all: Tally;
+  /** Patches that were resolved on an instance that is left out because of another arm. */
+  readonly resolvedLeftOut: number;
 }
 
 /** How two arms did on the compared instances, instance by instance. */
@@ -89,8 +110,14 @@ export interface ScoreTable {
   readonly results: readonly TableResult[];
 }
 
+interface Run {
+  readonly state: PreScoreState;
+  readonly cutOffBy?: CutOff;
+}
+
 interface Verdict {
   readonly verdict: ReadVerdict;
+  readonly fault: boolean;
   readonly fromPatchWritableLog: boolean;
   readonly ungradable: boolean;
 }
@@ -128,18 +155,19 @@ function objectsOf(text: string, file: string): { fields: Record<string, unknown
 function readRuns(text: string): {
   arms: AnyArmId[];
   ids: string[];
-  states: Map<string, PreScoreState>;
+  states: Map<string, Run>;
 } {
   const arms = new Set<AnyArmId>();
   const ids = new Set<string>();
-  const states = new Map<string, PreScoreState>();
+  const states = new Map<string, Run>();
   for (const { fields, where } of objectsOf(text, 'runs file')) {
-    const { instanceId, arm, state } = fields;
+    const { instanceId, arm, state, cutOffBy } = fields;
     if (
       typeof instanceId !== 'string' ||
       typeof arm !== 'string' ||
       !isAnyArmId(arm) ||
-      !isOneOf(state, PRE_SCORE_STATES)
+      !isOneOf(state, PRE_SCORE_STATES) ||
+      !(cutOffBy === undefined || (state === 'empty_patch' && isOneOf(cutOffBy, CUT_OFFS)))
     ) {
       throw new Error(`${where}: not a run as score-prep writes one`);
     }
@@ -147,7 +175,7 @@ function readRuns(text: string): {
     if (states.has(key(arm, instanceId))) throw new Error(`${where}: the run is listed twice`);
     arms.add(arm);
     ids.add(instanceId);
-    states.set(key(arm, instanceId), state);
+    states.set(key(arm, instanceId), { state, ...(cutOffBy === undefined ? {} : { cutOffBy }) });
   }
   if (states.size === 0) throw new Error('the runs file has no run');
   if (states.size !== arms.size * ids.size) {
@@ -158,13 +186,14 @@ function readRuns(text: string): {
 
 function readVerdicts(
   files: readonly string[],
-  states: ReadonlyMap<string, PreScoreState>,
+  runsSha256: string,
+  states: ReadonlyMap<string, Run>,
 ): Map<string, Verdict> {
   const found = new Map<string, Verdict>();
   files.forEach((text, index) => {
     for (const { fields, where } of objectsOf(text, `verdicts file ${String(index + 1)}`)) {
-      const { arm, instanceId, verdict, fromPatchWritableLog, ungradable } = fields;
-      const flags = [fromPatchWritableLog, ungradable];
+      const { arm, instanceId, verdict, fault, fromPatchWritableLog, ungradable } = fields;
+      const flags = [fault, fromPatchWritableLog, ungradable];
       if (
         typeof arm !== 'string' ||
         typeof instanceId !== 'string' ||
@@ -173,13 +202,17 @@ function readVerdicts(
       ) {
         throw new Error(`${where}: not a verdict as score-read writes one`);
       }
+      if (fields['runsSha256'] !== runsSha256) {
+        throw new Error(`${where}: the verdict was read for another runs file`);
+      }
       const id = key(arm, instanceId);
-      const state = states.get(id);
+      const state = states.get(id)?.state;
       if (state === undefined) throw new Error(`${where}: the run is not in the runs file`);
       if (state !== 'to_score') throw new Error(`${where}: the run was not marked for scoring`);
       if (found.has(id)) throw new Error(`${where}: the run has more than one verdict`);
       found.set(id, {
         verdict,
+        fault: fault === true,
         fromPatchWritableLog: fromPatchWritableLog === true,
         ungradable: ungradable === true,
       });
@@ -188,26 +221,50 @@ function readVerdicts(
   return found;
 }
 
+/** No usable instance is an answer too: nothing can be compared, and the table says so. */
 function readUsable(text: string, ids: readonly string[]): Set<string> {
-  const usable = linesOf(text).map(({ row }) => row);
-  if (usable.length === 0) throw new Error('the usable file names no instance');
-  if (new Set(usable).size !== usable.length) throw new Error('the usable file names an instance twice');
-  if (!usable.every((id) => ids.includes(id))) {
-    throw new Error('the usable file names an instance that is not in the runs file');
+  const known = new Set(ids);
+  const usable = new Set<string>();
+  for (const { row } of linesOf(text)) {
+    if (!known.has(row)) throw new Error('the usable file names an instance that is not in the runs file');
+    if (usable.has(row)) throw new Error('the usable file names an instance twice');
+    usable.add(row);
   }
-  return new Set(usable);
+  return usable;
+}
+
+function tallyOf(results: readonly TableResult[]): Tally {
+  const count = (wanted: (result: TableResult) => boolean): number => results.filter(wanted).length;
+  return {
+    outcomes: Object.fromEntries(
+      SCORE_VERDICTS.map((name) => [name, count(({ outcome }) => outcome === name)]),
+    ) as Record<ScoreVerdict, number>,
+    cutOffByPipeline: count(({ cutOffBy }) => cutOffBy === 'pipeline'),
+    cutOffByTimeout: count(({ cutOffBy }) => cutOffBy === 'timeout'),
+    faults: count(({ fault }) => fault === true),
+    fromPatchWritableLog: count(({ fromPatchWritableLog }) => fromPatchWritableLog === true),
+    ungradable: count(({ ungradable }) => ungradable === true),
+  };
 }
 
 export function buildScoreTable(input: TableInput): ScoreTable {
   const { arms, ids, states } = readRuns(input.runs);
-  const verdicts = readVerdicts(input.verdicts, states);
+  const verdicts = readVerdicts(input.verdicts, input.runsSha256, states);
   const usable = readUsable(input.usable, ids);
 
   const outcomeOf = (arm: AnyArmId, instanceId: string): ScoreVerdict => {
-    const state = states.get(key(arm, instanceId)) ?? 'not_run';
+    const state = states.get(key(arm, instanceId))?.state ?? 'not_run';
     // Said first, so that a refusal still shows on an instance that is unusable as well.
-    if (state === 'refused' || state === 'unscored' || state === 'not_run') return state;
-    if (!usable.has(instanceId)) return 'unusable_task';
+    if (isOneOf(state, NOT_MEASURED_STATES)) return state;
+    if (!usable.has(instanceId)) {
+      // Such a patch is never given to the tool, so its verdict can only be an error for want of
+      // files. Any other says the list of usable instances is wrong, or is not the one that was used.
+      const verdict = verdicts.get(key(arm, instanceId))?.verdict ?? 'error';
+      if (verdict !== 'error') {
+        throw new Error(`arm ${arm}: an instance that is not in the usable file was scored`);
+      }
+      return 'unusable_task';
+    }
     if (state === 'empty_patch') return state;
     const read = verdicts.get(key(arm, instanceId));
     if (read === undefined) throw new Error(`arm ${arm}: a run marked for scoring has no verdict`);
@@ -232,12 +289,15 @@ export function buildScoreTable(input: TableInput): ScoreTable {
   const results = arms.flatMap((arm) =>
     ids.map((instanceId): TableResult => {
       const outcome = at(arm, instanceId);
+      const cutOffBy = states.get(key(arm, instanceId))?.cutOffBy;
       const read = NOT_MEASURED.includes(outcome) ? undefined : verdicts.get(key(arm, instanceId));
       return {
         arm,
         instanceId,
         outcome,
         compared: !out.has(instanceId),
+        ...(outcome === 'empty_patch' && cutOffBy !== undefined ? { cutOffBy } : {}),
+        ...(read?.fault === true ? { fault: true } : {}),
         ...(read?.fromPatchWritableLog === true ? { fromPatchWritableLog: true } : {}),
         ...(read?.ungradable === true ? { ungradable: true } : {}),
       };
@@ -247,18 +307,14 @@ export function buildScoreTable(input: TableInput): ScoreTable {
   const resolved = (arm: AnyArmId, id: string): boolean => at(arm, id) === 'resolved';
   const totals = arms.map((arm): ArmTotal => {
     const own = results.filter((result) => result.arm === arm);
-    const counts = Object.fromEntries(
-      SCORE_VERDICTS.map((name) => [name, own.filter(({ outcome }) => outcome === name).length]),
-    ) as Record<ScoreVerdict, number>;
     return {
       arm,
       stubbed: anyStubbedStagesOf(arm),
       resolved: compared.filter((id) => resolved(arm, id)).length,
       of: compared.length,
-      refused: counts.refused,
-      outcomes: counts,
-      fromPatchWritableLog: own.filter((result) => result.fromPatchWritableLog).length,
-      ungradable: own.filter((result) => result.ungradable).length,
+      compared: tallyOf(own.filter((result) => result.compared)),
+      all: tallyOf(own),
+      resolvedLeftOut: own.filter((result) => !result.compared && result.outcome === 'resolved').length,
     };
   });
 
@@ -282,21 +338,27 @@ export function buildScoreTable(input: TableInput): ScoreTable {
 export const SCORE_TABLE_HELP = `nexus-eval-ablation-score-table: join the verdicts to the runs, and count
 
 Usage:
-  nexus-eval-ablation-score-table --runs <file> --verdicts <file> [--verdicts <file> ...]
+  nexus-eval-ablation-score-table --runs <file> [--verdicts <file> ...]
       --usable <file> --out <new dir>
 
   --runs <file>       runs.jsonl, as score-prep wrote it.
-  --verdicts <file>   verdicts.jsonl, as score-read wrote it. Once for each arm.
-  --usable <file>     The ids whose reference fix passed on the scoring machine, one per line.
+  --verdicts <file>   verdicts.jsonl, as score-read wrote it. Once for each arm that had a patch
+                      to score; not at all when none had.
+  --usable <file>     The ids whose reference fix passed on the scoring machine, one per line,
+                      written down before any patch was scored.
                       Any other instance is unusable, and left out of every arm.
   --out <new dir>     Where to write. It must not exist yet.
   --help
 
 Writes results.jsonl (one line per arm and instance) and table.json.
-An instance counts only when every arm was measured on it. On those, anything but resolved counts
-against the arm, an error included, whoever caused it: read the errors beside the totals.
-Exit 0: every instance was compared.
-Exit 3: written, with at least one instance left out of every arm.
+An instance counts only when every arm was measured on it. One that is unusable, or is refused,
+not_started, unscored or not_run in any arm, is left out of every arm. That can take a win from
+another arm, and a file altered on the run machine could bring it about: read what was left out.
+On the others, anything but resolved counts against the arm, whoever caused it. A run that was cut
+off (its pipeline threw, or it met the time limit) and an error can be a machine's fault or a login
+that ran out; they are printed beside the total, and so are verdicts a patch could influence.
+Exit 0: every instance was compared, and no scoring fault counts in a total.
+Exit 3: written, but an instance was left out of every arm, or a scoring fault counts in a total.
 Exit 2: refused or failed. A failure while writing leaves --out incomplete, and says so.
 It counts and draws no conclusion. A few instances cannot separate two arms, and a resolved
 verdict is what the evaluation tool said: a patch can forge one. It has been run on made-up
@@ -339,16 +401,16 @@ function parseArgs(args: readonly string[]): Plan {
     if (given.length > 0 && flag !== '--verdicts') throw new Error(`${flag} is given twice`);
     values.set(flag, [...given, value]);
   }
-  const need = (flag: Flag): [string, ...string[]] => {
-    const [first, ...rest] = values.get(flag) ?? [];
-    if (first === undefined) throw new Error(`${flag} is required`);
-    return [first, ...rest];
+  const need = (flag: Flag): string => {
+    const value = values.get(flag)?.[0];
+    if (value === undefined) throw new Error(`${flag} is required`);
+    return value;
   };
   return {
-    runs: need('--runs')[0],
-    verdicts: need('--verdicts'),
-    usable: need('--usable')[0],
-    out: need('--out')[0],
+    runs: need('--runs'),
+    verdicts: values.get('--verdicts') ?? [],
+    usable: need('--usable'),
+    out: need('--out'),
   };
 }
 
@@ -376,6 +438,7 @@ export async function runScoreTableCli(args: readonly string[], deps: ScoreTable
 
   const { results, ...table } = buildScoreTable({
     runs: runs.text,
+    runsSha256: runs.sha256,
     verdicts: verdicts.map(({ text }) => text),
     usable: usable.text,
   });
@@ -401,14 +464,22 @@ export async function runScoreTableCli(args: readonly string[], deps: ScoreTable
     deps.write(`left out ${instanceId}: ${why}\n`);
   }
   for (const total of table.arms) {
+    const { compared, all } = total;
     const stubbed = total.stubbed.length === 0 ? 'none' : total.stubbed.join(', ');
-    // The errors among the compared instances: those are the ones in the total beside them.
-    const errors = results.filter(
-      (result) => result.arm === total.arm && result.compared && result.outcome === 'error',
-    ).length;
+    const n = (name: ScoreVerdict): string => String(all.outcomes[name]);
     deps.write(
-      `${total.arm}: resolved ${String(total.resolved)} of ${String(total.of)}; ` +
-        `refused ${String(total.refused)}; error ${String(errors)}; stubbed: ${stubbed}\n`,
+      `${total.arm}: resolved ${String(total.resolved)} of ${String(total.of)} compared; stubbed: ${stubbed}\n` +
+        `  counted against it: unresolved ${String(compared.outcomes.unresolved)}, ` +
+        `did not apply ${String(compared.outcomes.patch_did_not_apply)}, ` +
+        `test timeout ${String(compared.outcomes.timeout)}, ` +
+        `error ${String(compared.outcomes.error)} (scoring fault ${String(compared.faults)}, ` +
+        `ungradable ${String(compared.ungradable)}), ` +
+        `empty patch ${String(compared.outcomes.empty_patch)} ` +
+        `(pipeline threw ${String(compared.cutOffByPipeline)}, time limit ${String(compared.cutOffByTimeout)})\n` +
+        `  verdicts from a log a patch can write: ${String(compared.fromPatchWritableLog)}\n` +
+        `  of all ${String(table.instances)}: unusable ${n('unusable_task')}, refused ${n('refused')}, ` +
+        `not started ${n('not_started')}, unscored ${n('unscored')}, not run ${n('not_run')}; ` +
+        `resolved but left out ${String(total.resolvedLeftOut)}\n`,
     );
   }
   for (const pair of table.pairs) {
@@ -417,5 +488,9 @@ export async function runScoreTableCli(args: readonly string[], deps: ScoreTable
         `only ${pair.second} ${String(pair.onlySecond)}, neither ${String(pair.neither)}\n`,
     );
   }
-  return table.left.length > 0 ? 3 : 0;
+  const faults = table.arms.reduce((sum, { compared }) => sum + compared.faults, 0);
+  if (faults > 0) {
+    deps.write(`${String(faults)} scoring fault(s) count in the totals: explain each before using them\n`);
+  }
+  return table.left.length > 0 || faults > 0 ? 3 : 0;
 }

@@ -19,6 +19,7 @@
  * @module ablation-score-read
  */
 
+import { createHash } from 'node:crypto';
 import { dirname, join, sep } from 'node:path';
 
 import { armModelName, assertInstanceId, jsonLine } from './ablation-record.js';
@@ -179,6 +180,8 @@ export async function runScoreReadCli(args: readonly string[], deps: ScoreReadDe
   const runsBytes = await deps.readPlainIfThere(plan.runs, MAX_RUNS_BYTES);
   if (runsBytes === undefined) throw new Error('the runs file is not there');
   const submitted = submittedOf(decode(runsBytes, 'the runs file'), plan.arm);
+  // Written beside every verdict, so that a verdict cannot be counted with the runs of another batch.
+  const runsSha256 = createHash('sha256').update(runsBytes).digest('hex');
   if (submitted.length === 0) throw new Error('the runs file marks no run of this arm for scoring');
 
   /** A file of the run directory, read only when its directory really is inside the run directory. */
@@ -227,11 +230,13 @@ export async function runScoreReadCli(args: readonly string[], deps: ScoreReadDe
     }
   }
 
+  const faulted = new Set(faults.map(({ instanceId }) => instanceId));
   const counts: Record<string, number> = {};
   for (const { verdict } of verdicts) counts[verdict] = (counts[verdict] ?? 0) + 1;
   const readSummary = {
     arm: plan.arm,
     runId: plan.runId,
+    runsSha256,
     timeoutSeconds: plan.timeoutSeconds,
     submitted: submitted.length,
     verdicts: counts,
@@ -243,7 +248,16 @@ export async function runScoreReadCli(args: readonly string[], deps: ScoreReadDe
   try {
     await deps.writeNew(
       join(plan.out, 'verdicts.jsonl'),
-      verdicts.map((verdict) => jsonLine({ arm: plan.arm, ...verdict })).join(''),
+      verdicts
+        .map((verdict) =>
+          jsonLine({
+            arm: plan.arm,
+            ...verdict,
+            ...(faulted.has(verdict.instanceId) ? { fault: true } : {}),
+            runsSha256,
+          }),
+        )
+        .join(''),
     );
     await deps.writeNew(join(plan.out, 'read-summary.json'), `${JSON.stringify(readSummary, null, 2)}\n`);
   } catch (error) {

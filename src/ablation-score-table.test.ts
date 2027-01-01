@@ -3,17 +3,19 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import { SCORE_TABLE_HELP, buildScoreTable, runScoreTableCli } from './ablation-score-table.js';
-import type { ScoreTableDeps } from './ablation-score-table.js';
+import type { ScoreTableDeps, TableInput } from './ablation-score-table.js';
 
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
 const line = (value: unknown): string => `${JSON.stringify(value)}\n`;
 const run = (arm: string, instanceId: string, state = 'to_score'): string => line({ instanceId, arm, state });
+const RUNS_SHA = 'ab'.repeat(32);
 const verdict = (
   arm: string,
   instanceId: string,
   value: string,
   over: Record<string, unknown> = {},
-): string => line({ arm, instanceId, verdict: value, ...over });
+): string => line({ arm, instanceId, verdict: value, runsSha256: RUNS_SHA, ...over });
+const table = (input: Omit<TableInput, 'runsSha256'>) => buildScoreTable({ runsSha256: RUNS_SHA, ...input });
 
 const A = 'a__a-1';
 const B = 'b__b-2';
@@ -23,7 +25,7 @@ const two = (ids: string[]): string =>
 
 describe('buildScoreTable', () => {
   it('counts resolved over the instances every arm was measured on', () => {
-    const out = buildScoreTable({
+    const out = table({
       runs: two([A, B]),
       verdicts: [
         verdict('full', A, 'resolved') + verdict('full', B, 'resolved'),
@@ -34,8 +36,8 @@ describe('buildScoreTable', () => {
     expect(out.compared).toEqual([A, B]);
     expect(out.left).toEqual([]);
     expect(out.arms).toMatchObject([
-      { arm: 'full', stubbed: [], resolved: 2, of: 2, refused: 0 },
-      { arm: 'single-shot', resolved: 1, of: 2, refused: 0 },
+      { arm: 'full', stubbed: [], resolved: 2, of: 2 },
+      { arm: 'single-shot', resolved: 1, of: 2 },
     ]);
     expect(out.arms[1]?.stubbed).toContain('decompose');
     expect(out.pairs).toEqual([
@@ -43,10 +45,10 @@ describe('buildScoreTable', () => {
     ]);
   });
 
-  it.each(['refused', 'unscored', 'not_run'])(
+  it.each(['refused', 'not_started', 'unscored', 'not_run'])(
     'leaves an instance that is %s in one arm out of every arm',
     (state) => {
-      const out = buildScoreTable({
+      const out = table({
         runs: run('full', A) + run('full', B) + run('single-shot', A) + run('single-shot', B, state),
         verdicts: [
           verdict('full', A, 'unresolved') +
@@ -58,20 +60,20 @@ describe('buildScoreTable', () => {
       expect(out.compared).toEqual([A]);
       expect(out.left).toEqual([{ instanceId: B, because: [{ arm: 'single-shot', outcome: state }] }]);
       expect(out.arms).toMatchObject([
-        { arm: 'full', resolved: 0, of: 1, refused: 0, outcomes: { resolved: 1, unresolved: 1 } },
         {
-          arm: 'single-shot',
-          resolved: 1,
+          arm: 'full',
+          resolved: 0,
           of: 1,
-          refused: state === 'refused' ? 1 : 0,
-          outcomes: { [state]: 1 },
+          resolvedLeftOut: 1,
+          all: { outcomes: { resolved: 1, unresolved: 1 } },
         },
+        { arm: 'single-shot', resolved: 1, of: 1, resolvedLeftOut: 0, all: { outcomes: { [state]: 1 } } },
       ]);
     },
   );
 
   it('leaves out an instance whose reference fix did not pass, whatever its verdicts say', () => {
-    const out = buildScoreTable({
+    const out = table({
       runs: two([A, B]),
       verdicts: [
         // The reader gives an instance that was never handed to the tool an error; the other arm has no line.
@@ -93,45 +95,45 @@ describe('buildScoreTable', () => {
   });
 
   it('keeps a refusal visible on an instance that is unusable as well', () => {
-    const out = buildScoreTable({
+    const out = table({
       runs: run('full', A) + run('full', B, 'refused'),
       verdicts: [verdict('full', A, 'resolved')],
       usable: A,
     });
-    expect(out.arms[0]).toMatchObject({ refused: 1, outcomes: { refused: 1, unusable_task: 0 } });
+    expect(out.arms[0]).toMatchObject({ all: { outcomes: { refused: 1, unusable_task: 0 } } });
   });
 
   it.each(['unresolved', 'patch_did_not_apply', 'timeout', 'error'])(
     'counts %s against the arm and does not leave the instance out',
     (value) => {
-      const out = buildScoreTable({
+      const out = table({
         runs: two([A]),
         verdicts: [verdict('full', A, value) + verdict('single-shot', A, 'resolved')],
         usable: A,
       });
       expect(out.compared).toEqual([A]);
       expect(out.arms).toMatchObject([
-        { resolved: 0, of: 1, outcomes: { [value]: 1 } },
+        { resolved: 0, of: 1, compared: { outcomes: { [value]: 1 } } },
         { resolved: 1, of: 1 },
       ]);
     },
   );
 
   it('counts an empty patch against the arm, without a verdict', () => {
-    const out = buildScoreTable({
+    const out = table({
       runs: run('full', A, 'empty_patch') + run('single-shot', A),
       verdicts: [verdict('single-shot', A, 'resolved')],
       usable: A,
     });
     expect(out.arms).toMatchObject([
-      { resolved: 0, of: 1, outcomes: { empty_patch: 1 } },
+      { resolved: 0, of: 1, compared: { outcomes: { empty_patch: 1 } } },
       { resolved: 1, of: 1 },
     ]);
     expect(out.pairs).toMatchObject([{ both: 0, onlyFirst: 0, onlySecond: 1, neither: 0 }]);
   });
 
   it('counts the verdicts that were read from a place a patch can write', () => {
-    const out = buildScoreTable({
+    const out = table({
       runs: run('full', A) + run('full', B),
       verdicts: [
         verdict('full', A, 'timeout', { fromPatchWritableLog: true }) +
@@ -139,16 +141,101 @@ describe('buildScoreTable', () => {
       ],
       usable: `${A}\n${B}`,
     });
-    expect(out.arms[0]).toMatchObject({ fromPatchWritableLog: 1, ungradable: 1 });
+    expect(out.arms[0]).toMatchObject({ compared: { fromPatchWritableLog: 1, ungradable: 1, faults: 0 } });
     expect(out.results).toEqual([
       { arm: 'full', instanceId: A, outcome: 'timeout', compared: true, fromPatchWritableLog: true },
       { arm: 'full', instanceId: B, outcome: 'error', compared: true, ungradable: true },
     ]);
   });
 
+  it('keeps what is compared apart from the whole batch', () => {
+    const cut = (id: string, cutOffBy: string): string =>
+      line({ instanceId: id, arm: 'full', state: 'empty_patch', cutOffBy });
+    const out = table({
+      runs:
+        run('full', A) +
+        cut(B, 'timeout') +
+        cut(C, 'pipeline') +
+        run('full', 'd__d-4') +
+        run('single-shot', A) +
+        run('single-shot', B) +
+        run('single-shot', C, 'refused') +
+        run('single-shot', 'd__d-4', 'unscored'),
+      verdicts: [
+        verdict('full', A, 'error', { fault: true }) +
+          verdict('full', 'd__d-4', 'error', { fault: true, ungradable: true, fromPatchWritableLog: true }),
+        verdict('single-shot', A, 'resolved') + verdict('single-shot', B, 'resolved'),
+      ],
+      usable: [A, B, C, 'd__d-4'].join('\n'),
+    });
+    expect(out.compared).toEqual([A, B]);
+    expect(out.arms[0]).toMatchObject({
+      resolved: 0,
+      of: 2,
+      compared: {
+        cutOffByTimeout: 1,
+        cutOffByPipeline: 0,
+        faults: 1,
+        ungradable: 0,
+        fromPatchWritableLog: 0,
+        outcomes: { error: 1, empty_patch: 1 },
+      },
+      all: {
+        cutOffByTimeout: 1,
+        cutOffByPipeline: 1,
+        faults: 2,
+        ungradable: 1,
+        fromPatchWritableLog: 1,
+        outcomes: { error: 2, empty_patch: 2 },
+      },
+    });
+    expect(out.results.slice(0, 4)).toEqual([
+      { arm: 'full', instanceId: A, outcome: 'error', compared: true, fault: true },
+      { arm: 'full', instanceId: B, outcome: 'empty_patch', compared: true, cutOffBy: 'timeout' },
+      { arm: 'full', instanceId: C, outcome: 'empty_patch', compared: false, cutOffBy: 'pipeline' },
+      {
+        arm: 'full',
+        instanceId: 'd__d-4',
+        outcome: 'error',
+        compared: false,
+        fault: true,
+        fromPatchWritableLog: true,
+        ungradable: true,
+      },
+    ]);
+  });
+
+  it('does not carry the fault of a patch that was never given to the tool', () => {
+    const out = table({
+      runs: run('full', A),
+      verdicts: [verdict('full', A, 'error', { fault: true })],
+      usable: '',
+    });
+    expect(out.results).toEqual([{ arm: 'full', instanceId: A, outcome: 'unusable_task', compared: false }]);
+    expect(out.arms[0]).toMatchObject({ all: { faults: 0 } });
+  });
+
+  it('takes an empty patch on an unusable instance as unusable, and not as a failure', () => {
+    const out = table({
+      runs: run('full', A, 'empty_patch') + run('full', B, 'empty_patch'),
+      verdicts: [],
+      usable: B,
+    });
+    expect(out.results.map(({ outcome }) => outcome)).toEqual(['unusable_task', 'empty_patch']);
+  });
+
+  it('compares nothing when no reference fix passed', () => {
+    const out = table({ runs: two([A]), verdicts: [], usable: '\n' });
+    expect(out.compared).toEqual([]);
+    expect(out.arms).toMatchObject([
+      { resolved: 0, of: 0 },
+      { resolved: 0, of: 0 },
+    ]);
+  });
+
   it('compares every two arms', () => {
     const arms = ['full', 'minus-qa', 'worker-verifier'];
-    const out = buildScoreTable({
+    const out = table({
       runs: arms.map((arm) => run(arm, A)).join(''),
       verdicts: arms.map((arm) => verdict(arm, A, arm === 'minus-qa' ? 'resolved' : 'unresolved')),
       usable: A,
@@ -197,14 +284,41 @@ describe('buildScoreTable', () => {
     ['a runs file with no run', { runs: '\n', verdicts: [] }, /no run/],
     ['a usable id that is not in the runs', { usable: `${A}\n${C}` }, /usable/],
     ['a usable id listed twice', { usable: `${A}\n${A}` }, /usable/],
-    ['no usable id', { usable: '\n' }, /usable/],
+    [
+      'a verdict read for another runs file',
+      { verdicts: [verdict('full', A, 'resolved', { runsSha256: 'f'.repeat(64) })] },
+      /another runs file/,
+    ],
+    [
+      'a verdict that names no runs file',
+      { verdicts: [verdict('full', A, 'resolved', { runsSha256: undefined })] },
+      /another runs file/,
+    ],
+    [
+      'a cut-off that is not on the list',
+      { runs: line({ instanceId: A, arm: 'full', state: 'empty_patch', cutOffBy: 'x' }) },
+      /runs file, line 1/,
+    ],
+    [
+      'a cut-off on a run with a patch',
+      { runs: line({ instanceId: A, arm: 'full', state: 'to_score', cutOffBy: 'timeout' }) },
+      /runs file, line 1/,
+    ],
+    [
+      'a verdict on an instance that is not usable',
+      {
+        runs: two([A, B]),
+        verdicts: [...good.verdicts, verdict('full', B, 'unresolved'), verdict('single-shot', B, 'error')],
+      },
+      /not in the usable file/,
+    ],
   ] as const)('refuses %s', (_name, over, reason) => {
-    expect(() => buildScoreTable({ ...good, ...over })).toThrow(reason);
+    expect(() => table({ ...good, ...over })).toThrow(reason);
   });
 
   it('reads files with carriage returns and blank lines', () => {
     const crlf = (text: string): string => `\n${text.replaceAll('\n', '\r\n')}\r\n`;
-    const out = buildScoreTable({
+    const out = table({
       runs: crlf(good.runs),
       verdicts: good.verdicts.map(crlf),
       usable: crlf(A),
@@ -213,10 +327,14 @@ describe('buildScoreTable', () => {
   });
 });
 
+const CLI_RUNS = two([A, B]);
+const bound = (arm: string, id: string, value: string, over: Record<string, unknown> = {}): string =>
+  verdict(arm, id, value, { runsSha256: sha(CLI_RUNS), ...over });
 const FILES: Record<string, string> = {
-  '/lap/runs.jsonl': two([A, B]),
-  '/lap/v-full.jsonl': verdict('full', A, 'resolved') + verdict('full', B, 'resolved'),
-  '/lap/v-one.jsonl': verdict('single-shot', A, 'error') + verdict('single-shot', B, 'resolved'),
+  '/lap/runs.jsonl': CLI_RUNS,
+  '/lap/v-full.jsonl': bound('full', A, 'resolved') + bound('full', B, 'resolved'),
+  '/lap/v-one.jsonl':
+    bound('single-shot', A, 'error', { ungradable: true }) + bound('single-shot', B, 'resolved'),
   '/lap/usable.txt': `${A}\n${B}\n`,
 };
 const ARGS = [
@@ -268,8 +386,8 @@ describe('runScoreTableCli', () => {
     const w = world();
     expect(await runScoreTableCli(ARGS, w.deps)).toBe(0);
     expect(w.files.get('/lap/table/results.jsonl')?.split('\n')).toHaveLength(5);
-    const table = JSON.parse(w.files.get('/lap/table/table.json') ?? '{}') as Record<string, unknown>;
-    expect(table).toMatchObject({
+    const written = JSON.parse(w.files.get('/lap/table/table.json') ?? '{}') as Record<string, unknown>;
+    expect(written).toMatchObject({
       inputs: {
         runsSha256: sha(FILES['/lap/runs.jsonl'] ?? ''),
         verdictsSha256: [sha(FILES['/lap/v-full.jsonl'] ?? ''), sha(FILES['/lap/v-one.jsonl'] ?? '')],
@@ -279,38 +397,72 @@ describe('runScoreTableCli', () => {
       compared: [A, B],
       left: [],
     });
-    expect(table).not.toHaveProperty('results');
-    const text = w.printed.join('');
-    expect(text).toMatch(/compared: 2 of 2 instances/);
-    expect(text).toMatch(/full: resolved 2 of 2; refused 0; error 0; stubbed: none/);
-    expect(text).toMatch(
-      /single-shot: resolved 1 of 2; refused 0; error 1; stubbed: research, plan, vote, decompose, qaReview/,
+    expect(written).not.toHaveProperty('results');
+    expect(w.printed.join('')).toBe(
+      [
+        'compared: 2 of 2 instances',
+        'full: resolved 2 of 2 compared; stubbed: none',
+        '  counted against it: unresolved 0, did not apply 0, test timeout 0, error 0 (scoring fault 0, ungradable 0), empty patch 0 (pipeline threw 0, time limit 0)',
+        '  verdicts from a log a patch can write: 0',
+        '  of all 2: unusable 0, refused 0, not started 0, unscored 0, not run 0; resolved but left out 0',
+        'single-shot: resolved 1 of 2 compared; stubbed: research, plan, vote, decompose, qaReview',
+        '  counted against it: unresolved 0, did not apply 0, test timeout 0, error 1 (scoring fault 0, ungradable 1), empty patch 0 (pipeline threw 0, time limit 0)',
+        '  verdicts from a log a patch can write: 0',
+        '  of all 2: unusable 0, refused 0, not started 0, unscored 0, not run 0; resolved but left out 0',
+        'full and single-shot: both 1, only full 1, only single-shot 0, neither 0',
+        '',
+      ].join('\n'),
     );
-    expect(text).toMatch(/full and single-shot: both 1, only full 1, only single-shot 0, neither 0/);
   });
 
-  it('returns 3 and says so when an instance was left out, or none is left', async () => {
-    const some = world({ files: { '/lap/usable.txt': A } });
-    expect(await runScoreTableCli(ARGS, some.deps)).toBe(3);
-    expect(some.printed.join('')).toMatch(/compared: 1 of 2 instances/);
-    expect(some.printed.join('')).toMatch(/left out b__b-2: full unusable_task, single-shot unusable_task/);
-    const none = world({
+  it('returns 3 and says so when an instance was left out, with the wins that went with it', async () => {
+    const runs = two([A]) + run('full', B) + run('single-shot', B, 'refused');
+    const own = { runsSha256: sha(runs) };
+    const w = world({
       files: {
-        '/lap/runs.jsonl': run('full', A, 'refused') + run('single-shot', A),
-        '/lap/v-full.jsonl': '',
-        '/lap/v-one.jsonl': verdict('single-shot', A, 'resolved'),
-        '/lap/usable.txt': A,
+        '/lap/runs.jsonl': runs,
+        '/lap/v-full.jsonl':
+          verdict('full', A, 'timeout', { ...own, fromPatchWritableLog: true }) +
+          verdict('full', B, 'resolved', own),
+        '/lap/v-one.jsonl': verdict('single-shot', A, 'resolved', own),
       },
     });
-    expect(await runScoreTableCli(ARGS, none.deps)).toBe(3);
-    expect(none.printed.join('')).toMatch(/no instance can be compared/);
+    expect(await runScoreTableCli(ARGS, w.deps)).toBe(3);
+    const text = w.printed.join('');
+    expect(text).toMatch(/^compared: 1 of 2 instances\nleft out b__b-2: single-shot refused\n/);
+    expect(text).not.toMatch(/no instance can be compared|scoring fault\(s\)/);
+    expect(text).toMatch(
+      /full: resolved 0 of 1 compared;.*\n.*test timeout 1,.*\n.*can write: 1\n.*refused 0,.*left out 1\n/,
+    );
+    expect(text).toMatch(
+      /single-shot: resolved 1 of 1 compared;.*\n.*\n.*can write: 0\n.*refused 1,.*left out 0\n/,
+    );
+  });
+
+  it('returns 3 when a scoring fault counts in a total', async () => {
+    const w = world({
+      files: {
+        '/lap/v-full.jsonl': bound('full', A, 'error', { fault: true }) + bound('full', B, 'resolved'),
+      },
+    });
+    expect(await runScoreTableCli(ARGS, w.deps)).toBe(3);
+    expect(w.printed.join('')).toMatch(/1 scoring fault\(s\) count in the totals/);
+  });
+
+  it('needs no verdicts when no run had a patch to score', async () => {
+    const w = world({ files: { '/lap/runs.jsonl': run('full', A, 'not_started'), '/lap/usable.txt': '' } });
+    const args = ['--runs', '/lap/runs.jsonl', '--usable', '/lap/usable.txt', '--out', '/lap/table'];
+    expect(await runScoreTableCli(args, w.deps)).toBe(3);
+    expect(w.printed.join('')).toMatch(/no instance can be compared/);
   });
 
   it('refuses arguments it cannot use, and writes nothing', async () => {
     const w = world();
     await expect(runScoreTableCli(ARGS.slice(2), w.deps)).rejects.toThrow(/--runs is required/);
-    await expect(runScoreTableCli(ARGS.slice(0, 2), w.deps)).rejects.toThrow(/--verdicts is required/);
-    await expect(runScoreTableCli([...ARGS, '--out', 'x'], w.deps)).rejects.toThrow(/given twice/);
+    await expect(runScoreTableCli(ARGS.slice(0, 2), w.deps)).rejects.toThrow(/--usable is required/);
+    for (const flag of ['--runs', '--usable', '--out']) {
+      await expect(runScoreTableCli([...ARGS, flag, 'x'], w.deps), flag).rejects.toThrow(/given twice/);
+    }
     await expect(runScoreTableCli([...ARGS, '--more'], w.deps)).rejects.toThrow(/unknown argument/);
     await expect(runScoreTableCli(['--runs', '--out'], w.deps)).rejects.toThrow(/needs a value/);
     await expect(runScoreTableCli(['--runs', ''], w.deps)).rejects.toThrow(/needs a value/);

@@ -204,8 +204,8 @@ first run or a resumed one.
    machine; how is open, so today only time would be limited.
 7. **Read the report into a record of our own** rather than trusting its
    summary: per task and arm, one of `resolved`, `unresolved`, `empty_patch`,
-   `patch_did_not_apply`, `timeout`, `error`, `unusable_task`, `refused`, `unscored`,
-   `not_run`. `not_run` is a task and arm the batch never finished, so it has no
+   `patch_did_not_apply`, `timeout`, `error`, `unusable_task`, `refused`, `not_started`,
+   `unscored`, `not_run`. `not_started` is a run whose checkout could not be made, so no agent ran. `not_run` is a task and arm the batch never finished, so it has no
    line in `outcomes.jsonl`. The tool's summary lists a failed apply and a timeout alike
    under error, and writes no report for either. For a failed apply the reader
    takes the first line about applying in the tool's own log for the task, in
@@ -225,7 +225,7 @@ first run or a resumed one.
    step 1. `nexus-eval-ablation-score-table` joins the verdicts to the state of
    each run and counts, by rules fixed before any patch was scored: an instance
    counts only when every arm was measured on it, and on those anything but
-   `resolved` counts against the arm, `error` included. It has been run on
+   `resolved` counts against the arm, `error` and a run that was cut off included. It has been run on
    made-up files only. It does not join the other fields of the records.
 
 ## What a score will and will not mean
