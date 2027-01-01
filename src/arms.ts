@@ -169,27 +169,39 @@ export const TASK_TITLE_CHARS = 200;
 /** The id of the one task. */
 export const ONE_TASK_ID = 'task-1';
 
+/** The most paths a one-task arm may be given. Every one of them goes into the implement stage's prompt. */
+export const MAX_WRITE_PATHS = 256;
+/** The longest name taken as a write path, in characters. */
+export const MAX_WRITE_NAME_CHARS = 255;
+
 /**
- * A name the pipeline's check on a write path accepts, as one path part. The
- * pipeline refuses a task outright for one path it does not accept, so such a
- * name is left out here. `.git` is left out too: it is not the task's to write.
+ * A name taken as a write path. It must be one the pipeline's own check on a
+ * write path accepts, as one path part: the pipeline refuses a task outright
+ * for one path it does not accept. Left out beyond that, as this harness's own
+ * choice:
+ *
+ * - `.git` and any name that starts with it once case and trailing dots and
+ *   spaces are set aside (`.GIT`, `.git `, `.github`, `.gitmodules`), and a
+ *   short name of the form `git~1`: not the task's to write.
+ * - a name with a control, format or line-separator character, or longer than
+ *   the limit.
+ *
+ * The paths reach the implement stage as part of its prompt. Leaving a name
+ * out keeps it out of that prompt and out of the record; it is not a barrier.
  */
 function isWritableName(name: string): boolean {
-  return (
-    name.length > 0 &&
-    name !== '.' &&
-    name !== '..' &&
-    name !== '.git' &&
-    !name.startsWith('~') &&
-    // eslint-disable-next-line no-control-regex
-    !/[\u0000-\u001f\u007f/\\:$]/u.test(name)
-  );
+  if (name.length === 0 || name.length > MAX_WRITE_NAME_CHARS) return false;
+  if (name === '.' || name === '..' || name.startsWith('~')) return false;
+  if (/[/\\:$]/u.test(name) || /[\p{C}\p{Zl}\p{Zp}]/u.test(name)) return false;
+  const folded = name.toLowerCase().replace(/[. ]+$/u, '');
+  return !folded.startsWith('.git') && !/^git~\d+$/u.test(folded);
 }
 
 /**
  * The write paths of a one-task arm from the names at the top of a checkout:
- * every name the pipeline would accept, in a fixed order. `leftOut` counts the
- * names that were not taken, `.git` among them.
+ * every name that is taken, in a fixed order. `leftOut` counts the names that
+ * were not, `.git` among them. The caller lists the names; this does not look
+ * at the checkout, so it cannot tell a link from a directory.
  */
 export function writePathsOf(entries: readonly string[]): { paths: string[]; leftOut: number } {
   const names = [...new Set(entries)];
@@ -205,9 +217,25 @@ export class NoWritePathError extends Error {
   }
 }
 
+/** A one-task arm was asked for with more paths than the limit. It is refused, not given a shorter list. */
+export class TooManyWritePathsError extends Error {
+  constructor() {
+    super(`a one-task arm takes at most ${String(MAX_WRITE_PATHS)} write paths`);
+    this.name = 'TooManyWritePathsError';
+  }
+}
+
 function titleOf(text: string): string {
-  // Cut by characters, not code units, so a cut never leaves half of one.
-  return [...text.replace(/\s+/gu, ' ').trim()].slice(0, TASK_TITLE_CHARS).join('');
+  // Control and format characters are dropped: the title is put into prompts and logs as it is.
+  // Cut by code points, so a cut never splits a two-unit character; it can still part a letter from its accent.
+  return [
+    ...text
+      .replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, ' ')
+      .replace(/\s+/gu, ' ')
+      .trim(),
+  ]
+    .slice(0, TASK_TITLE_CHARS)
+    .join('');
 }
 
 /** The one task: the text it is given, whole, and the paths it may write. Calls nothing. */
@@ -244,13 +272,21 @@ export function buildOneTaskArm(
   if (!isOneTaskArmId(id)) throw new Error('not a one-task arm');
   const writePaths = [...context.writePaths];
   if (writePaths.length === 0) throw new NoWritePathError();
+  if (writePaths.length > MAX_WRITE_PATHS) throw new TooManyWritePathsError();
   if (!writePaths.every(isWritableName) || new Set(writePaths).size !== writePaths.length) {
-    throw new Error('a write path is not one the pipeline accepts, or is given twice');
+    throw new Error('a write path is not one the pipeline accepts and this harness takes, or is given twice');
   }
   const all: Required<Stubs> = {
     ...STUBS['minus-research'],
     ...STUBS['minus-vote'],
     ...STUBS['minus-qa'],
+    // No voteRecordId: no vote was held, so there is no record to point at.
+    vote: () =>
+      Promise.resolve({
+        kind: 'approved',
+        approvalPercentage: 0,
+        proposal: `STUBBED: no vote was held (ablation arm ${id})`,
+      }),
     plan: (task) => Promise.resolve(task),
     decompose: (plan) => Promise.resolve([oneTask(plan, writePaths)]),
   } as Required<Stubs>;

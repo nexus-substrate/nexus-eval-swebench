@@ -8,10 +8,13 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ARM_IDS,
   MEASUREMENT_ONLY,
+  MAX_WRITE_NAME_CHARS,
+  MAX_WRITE_PATHS,
   NoWritePathError,
   ONE_TASK_ARM_IDS,
   ONE_TASK_ID,
   TASK_TITLE_CHARS,
+  TooManyWritePathsError,
   buildOneTaskArm,
   isArmId,
   isOneTaskArmId,
@@ -88,8 +91,8 @@ describe('one-task arm ids', () => {
 
 describe('writePathsOf', () => {
   it('takes every name the pipeline accepts, in a fixed order, and counts the rest', () => {
-    expect(writePathsOf(['src', 'README.md', '.github', 'a b', 'tests', '.git'])).toEqual({
-      paths: ['.github', 'README.md', 'a b', 'src', 'tests'],
+    expect(writePathsOf(['src', 'README.md', '.editorconfig', 'a b', 'tests', '.git'])).toEqual({
+      paths: ['.editorconfig', 'README.md', 'a b', 'src', 'tests'],
       leftOut: 1,
     });
   });
@@ -110,6 +113,42 @@ describe('writePathsOf', () => {
       '.git',
     ];
     expect(writePathsOf([...refused, 'ok'])).toEqual({ paths: ['ok'], leftOut: refused.length });
+  });
+
+  it("leaves out names that are git's own, however they are spelled", () => {
+    const gits = [
+      '.git',
+      '.GIT',
+      '.git ',
+      '.git.',
+      '.Git. .',
+      '.github',
+      '.gitmodules',
+      '.gitattributes',
+      '.gitignore',
+      'GIT~1',
+      'git~12',
+    ];
+    expect(writePathsOf([...gits, 'git', 'gitlab', '.g', 'dot.git'])).toEqual({
+      paths: ['.g', 'dot.git', 'git', 'gitlab'],
+      leftOut: gits.length,
+    });
+  });
+
+  it('leaves out a name with a control or format character, and one over the length limit', () => {
+    const bad = [
+      'a\u0085b',
+      'a\u2028b',
+      'a\u202eb',
+      '.git\u200c',
+      'a\u001bb',
+      'x'.repeat(MAX_WRITE_NAME_CHARS + 1),
+    ];
+    const ok = 'x'.repeat(MAX_WRITE_NAME_CHARS);
+    expect(writePathsOf([...bad, ok, 'é', '日本'])).toEqual({
+      paths: [ok, 'é', '日本'].sort(),
+      leftOut: bad.length,
+    });
   });
 
   it('gives no path for a checkout with nothing it can name', () => {
@@ -137,9 +176,35 @@ describe('buildOneTaskArm', () => {
     expect(() => build('single-shot', fakeStages(), [])).toThrow(NoWritePathError);
   });
 
+  it('refuses more paths than the limit instead of cutting the list', () => {
+    const many = Array.from({ length: MAX_WRITE_PATHS + 1 }, (_, n) => `d${String(n)}`);
+    expect(() => build('single-shot', fakeStages(), many)).toThrow(TooManyWritePathsError);
+    expect(build('single-shot', fakeStages(), many.slice(1)).writePaths).toHaveLength(MAX_WRITE_PATHS);
+  });
+
+  it('names its own arm in the stubbed vote, and carries no vote record', async () => {
+    for (const id of ['single-shot', 'worker-verifier'] as const) {
+      const vote = await build(id, fakeStages()).stages.vote('plan', '');
+      expect(vote.kind).toBe('approved');
+      expect(vote.voteRecordId).toBeUndefined();
+      expect(vote.proposal).toBe(`STUBBED: no vote was held (ablation arm ${id})`);
+    }
+  });
+
+  it('drops control and format characters from the title and keeps the description as given', async () => {
+    const { stages } = build('single-shot', fakeStages());
+    const text = 'Fix\u001b[31m the\u202e parser\u0000\u200b now';
+    const [task] = await stages.decompose(text);
+    expect(task?.title).toBe('Fix [31m the parser now');
+    expect(task?.description).toBe(text);
+  });
+
   it('refuses a path the pipeline would refuse, and a path given twice', () => {
     expect(() => build('single-shot', fakeStages(), ['src', '../x'])).toThrow(/not one the pipeline accepts/);
     expect(() => build('single-shot', fakeStages(), ['src', '.git'])).toThrow(/not one the pipeline accepts/);
+    expect(() => build('single-shot', fakeStages(), ['src', '.github'])).toThrow(
+      /not one the pipeline accepts/,
+    );
     expect(() => build('single-shot', fakeStages(), ['src', 'src'])).toThrow(/twice/);
   });
 
