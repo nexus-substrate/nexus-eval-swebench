@@ -8,7 +8,7 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename } from 'node:path';
 
-/** What opening something that is not a plain file fails with: a link, a pipe with no reader. */
+/** What opening something that is not a plain file fails with: a link, a socket. */
 const NOT_PLAIN = new Set(['ELOOP', 'ENXIO']);
 const CHUNK = 1024 * 1024;
 
@@ -20,7 +20,9 @@ const CHUNK = 1024 * 1024;
  * directories above it are followed. The limit is enforced on the bytes read,
  * since a file can grow, or report no size, after it is opened.
  *
- * Errors name the file by its last part only.
+ * The errors made here name the file by its last part only. An error from the
+ * system, such as for a file that is not there, is passed on as it is and
+ * carries the path it was given.
  */
 export async function readPlainFile(path: string, maxBytes: number): Promise<Uint8Array> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
@@ -50,7 +52,8 @@ export async function readPlainFile(path: string, maxBytes: number): Promise<Uin
       if (bytesRead === 0) break;
       total += bytesRead;
       if (total > maxBytes) throw over();
-      chunks.push(chunk.subarray(0, bytesRead));
+      // A short read is copied, so a file read in small pieces does not hold a whole buffer for each.
+      chunks.push(bytesRead === chunk.length ? chunk : Buffer.from(chunk.subarray(0, bytesRead)));
     }
     return Buffer.concat(chunks, total);
   } finally {

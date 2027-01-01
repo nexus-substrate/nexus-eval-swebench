@@ -322,23 +322,30 @@ snapshot is deleted.
 
 **Draft: this command has been run on made-up files only.** Nothing scores a
 patch yet; this step only sorts the runs and writes the files scoring will take.
-Run it on the laptop, from a build of this repository, with the task file made
-in step 1 (your own copy, not one from the results) and the fingerprint that
-`sha256sum` printed above.
+Run it on the laptop, in the same shell as the commands above (it uses `$dest`),
+from the build made in step 1; build again if that build is older than this
+command. Give it the task file made in step 1 (your own copy, not one from the
+results) and the 64 hex digits that `sha256sum` printed above, without the file
+name that follows them.
 
 ```sh
-node /path/to/harness/dist/ablation-score-prep-main.js \
+node ~/nexus-eval-swebench/dist/ablation-score-prep-main.js \
   --instances ~/ablation/pilot-pick/instances.jsonl --arms full,minus-qa \
   --results "$dest/out/pilot" --out ~/ablation/pilot-scoring \
-  --expect-outcomes-sha256 <the value sha256sum printed>
+  --expect-outcomes-sha256 <the 64 hex digits>
 ```
 
 It reads only `outcomes.jsonl`, and refuses to write into or around the results.
-It prints how many runs are `to_score`, `empty_patch`, `unscored` and `not_run`.
-Exit 0 means every line was used; exit 3 means the files were written but a
-line could not be used, a run is unscored, or no run has a line: read
-`summary.json` and `runs.jsonl` before going on. Exit 2 means it refused or
-failed; if it says the output is incomplete, remove that directory first.
+The output directory must not exist yet. It prints how many runs are `to_score`,
+`empty_patch`, `unscored` and `not_run`.
+
+- Exit 0: every line was used. Some runs may still be `not_run`, when the batch
+  did not finish them; the printed counts say how many.
+- Exit 3: the files were written, but a line could not be used, a run is
+  unscored, or no run has a line. Read `summary.json` and `runs.jsonl` before
+  going on.
+- Exit 2: it refused or failed, for example because the output directory
+  exists. If it says the output is incomplete, remove that directory first.
 
 A matching fingerprint shows the file is the one `sha256sum` saw on the laptop.
 It does not show the file is what the harness wrote: the agents ran as the same

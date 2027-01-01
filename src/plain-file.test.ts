@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -54,6 +55,17 @@ describe('readPlainFile', () => {
     await expect(readPlainFile(join(dir, 'sub'), 10)).rejects.toThrow('sub is not a plain file');
     execFileSync('mkfifo', [join(dir, 'pipe')]);
     await expect(readPlainFile(join(dir, 'pipe'), 10)).rejects.toThrow('pipe is not a plain file');
+  });
+
+  it('refuses a socket', async () => {
+    const path = join(dir, 'sock');
+    const server = createServer();
+    await new Promise<void>((done) => server.listen(path, done));
+    try {
+      await expect(readPlainFile(path, 10)).rejects.toThrow('sock is not a plain file');
+    } finally {
+      await new Promise((done) => server.close(done));
+    }
   });
 
   it('says a missing file is missing', async () => {
