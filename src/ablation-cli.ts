@@ -18,6 +18,9 @@ import { ISOLATIONS, type Isolation, TASK_FIELDS, assertInstanceId } from './abl
 import { ARM_IDS, type ArmId, isArmId } from './arms.js';
 import type { SweBenchInstance } from './types.js';
 
+/** The file whoever sets up a virtual machine for runs makes in it, as root. */
+export const VM_MARKER = '/etc/nexus-eval-vm';
+
 export const ABLATION_HELP = `nexus-eval-ablation: run SWE-bench instances through nexus-agents arms
 
 Usage:
@@ -31,7 +34,8 @@ Required:
   --out <dir>             Output directory (outcomes, records, predictions, manifest).
   --work-root <dir>       Scratch directory for checkouts. Must not be inside a repository.
   --isolation <kind>      ${ISOLATIONS.join(' | ')}.
-                          'container' and 'vm' are refused when no sign of one is found
+                          'container' and 'vm' are refused when no sign of one is found;
+                          'vm' also needs the marker file ${VM_MARKER}
                           (a guard against accidents, not a proof).
 
 Options:
@@ -75,6 +79,8 @@ export interface AblationCliDeps {
   readonly inContainer: () => boolean;
   /** True when this process runs inside a virtual machine. */
   readonly inVm: () => boolean;
+  /** True when an SSH agent is reachable from this process. */
+  readonly sshAgent: () => boolean;
   /** The path with links followed, as far as it exists. */
   readonly realPath: (path: string) => string;
   /** Refuses a home directory that is missing or holds push access. `assertHome` in a real run. */
@@ -109,14 +115,18 @@ export function inContainer(
 }
 
 /**
- * Looks for a sign of a virtual machine: the flag a hypervisor sets on the
- * guest's processors, or the hypervisor entry Linux shows. A machine that
- * hosts virtual machines does not have them. It guards against accidents only.
+ * Looks for a virtual machine that was set up for runs: the flag a hypervisor
+ * sets on the guest's processors (x86) or the hypervisor entry Linux shows,
+ * and the marker file its operator made. A KVM host has no such flag. Many
+ * machines people work on are virtual too, which is why the marker is asked
+ * for. It guards against accidents only.
  */
+
 export function inVm(
   read: (path: string) => string = (path) => readFileSync(path, 'utf8'),
   exists: (path: string) => boolean = existsSync,
 ): boolean {
+  if (!exists(VM_MARKER)) return false;
   if (exists('/sys/hypervisor/type')) return true;
   try {
     return /^flags\s*:.*\bhypervisor\b/m.test(read('/proc/cpuinfo'));
@@ -353,10 +363,15 @@ export async function runAblationCli(args: readonly string[], deps: AblationCliD
         '(no /.dockerenv, no /run/.containerenv, no KUBERNETES_SERVICE_HOST)',
     );
   }
+  // The agents run as this user and could use the agent's keys, whatever the child is given.
+  if (deps.sshAgent()) {
+    throw new Error('an SSH agent is reachable (SSH_AUTH_SOCK is set); start the run without one');
+  }
   if (plan.isolation === 'vm' && !deps.inVm()) {
     throw new Error(
-      '--isolation vm was stated, but no sign of a virtual machine was found ' +
-        '(no hypervisor flag in /proc/cpuinfo, no /sys/hypervisor/type)',
+      '--isolation vm was stated, but this is not a virtual machine set up for runs: it needs the file ' +
+        `${VM_MARKER}, made by whoever set the machine up, and a hypervisor flag in /proc/cpuinfo ` +
+        '(x86 only) or /sys/hypervisor/type',
     );
   }
   // Everything is checked before anything is printed, so a refused setting stops a dry run too.

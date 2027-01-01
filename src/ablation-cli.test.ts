@@ -45,6 +45,7 @@ function deps(over: Partial<AblationCliDeps> = {}): { deps: AblationCliDeps; see
       readFile: () => FILE,
       inContainer: () => true,
       inVm: () => true,
+      sshAgent: () => false,
       realPath: (path) => path,
       assertHome: () => Promise.resolve(),
       assertWorkRoot: () => Promise.resolve(),
@@ -390,7 +391,7 @@ describe('runAblationCli', () => {
     async (extra) => {
       const { deps: d, seen } = deps({ inVm: () => false });
       await expect(runAblationCli([...BASE, '--isolation', 'vm', ...extra], d)).rejects.toThrow(
-        /no sign of a virtual machine/,
+        /not a virtual machine set up for runs/,
       );
       expect(seen.runnerConfigs).toEqual([]);
       expect(seen.output).toBe('');
@@ -403,6 +404,18 @@ describe('runAblationCli', () => {
     expect(seen.runnerConfigs[0]).toMatchObject({ isolation: 'vm', home: '/h' });
     expect(seen.output).toContain('isolation: vm');
   });
+
+  it.each(['container', 'vm', 'dedicated-user', 'login-exposure-accepted'])(
+    'refuses to start under %s while an SSH agent is reachable, in a dry run too',
+    async (isolation) => {
+      const { deps: d, seen } = deps({ sshAgent: () => true });
+      await expect(runAblationCli([...BASE, '--isolation', isolation], d)).rejects.toThrow(
+        /an SSH agent is reachable/,
+      );
+      expect(seen.runnerConfigs).toEqual([]);
+      expect(seen.output).toBe('');
+    },
+  );
 
   it('does not ask about a virtual machine for a container', async () => {
     const { deps: d } = deps({ inVm: () => false });
@@ -474,48 +487,45 @@ describe('realPathOf', () => {
 
 describe('inVm', () => {
   const cpu = (flags: string): string => `processor\t: 0\nflags\t\t: ${flags}\nbogomips\t: 1\n`;
+  const marker = (path: string): boolean => path === '/etc/nexus-eval-vm';
+  const none = (): boolean => false;
 
-  it('takes the hypervisor flag as a sign', () => {
-    expect(
-      inVm(
-        () => cpu('fpu vme hypervisor lahf_lm'),
-        () => false,
-      ),
-    ).toBe(true);
+  it('takes the hypervisor flag as a sign, with the marker file', () => {
+    expect(inVm(() => cpu('fpu vme hypervisor lahf_lm'), marker)).toBe(true);
   });
 
-  it('takes the hypervisor entry as a sign', () => {
+  it('takes the hypervisor entry as a sign, with the marker file', () => {
     expect(
       inVm(
         () => cpu('fpu vme'),
-        (path) => path === '/sys/hypervisor/type',
+        (path) => marker(path) || path === '/sys/hypervisor/type',
       ),
     ).toBe(true);
   });
 
-  it('finds no sign on a machine that only hosts virtual machines', () => {
+  it('refuses any virtual machine that has no marker file', () => {
+    expect(inVm(() => cpu('fpu vme hypervisor lahf_lm'), none)).toBe(false);
     expect(
       inVm(
-        () => cpu('fpu vme vmx svm'),
-        () => false,
-      ),
-    ).toBe(false);
-    expect(
-      inVm(
-        () => 'model name\t: hypervisor edition\n',
-        () => false,
+        () => cpu('fpu'),
+        (path) => path === '/sys/hypervisor/type',
       ),
     ).toBe(false);
   });
 
+  it('does not take a longer word for the flag', () => {
+    expect(inVm(() => cpu('fpu nohypervisor hypervisors'), marker)).toBe(false);
+  });
+
+  it('finds no sign on a machine that only hosts virtual machines', () => {
+    expect(inVm(() => cpu('fpu vme vmx svm'), marker)).toBe(false);
+    expect(inVm(() => 'model name\t: hypervisor edition\n', marker)).toBe(false);
+  });
+
   it('finds no sign when the processor list cannot be read', () => {
-    expect(
-      inVm(
-        () => {
-          throw new Error('ENOENT');
-        },
-        () => false,
-      ),
-    ).toBe(false);
+    const unreadable = (): string => {
+      throw new Error('ENOENT');
+    };
+    expect(inVm(unreadable, marker)).toBe(false);
   });
 });

@@ -36,6 +36,7 @@ try {
     readFile: readText,
     inContainer: () => inContainer(),
     inVm: () => inVm(),
+    sshAgent: () => (process.env['SSH_AUTH_SOCK'] ?? '') !== '',
     realPath: realPathOf,
     assertHome,
     exists: existsSync,

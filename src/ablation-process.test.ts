@@ -692,6 +692,24 @@ describe('createProcessRunner', () => {
       expect(existsSync(join(home, 'login'))).toBe(true);
     });
 
+    it.each([
+      '.docker/config.json',
+      '.kube',
+      '.config/gcloud',
+      '.gnupg',
+      '.password-store',
+      '.aws',
+      '.npmrc',
+    ])('is refused when it holds %s', async (name) => {
+      const home = join(root, 'run-home');
+      mkdirSync(join(home, name), { recursive: true });
+      for (const isolation of ['container', 'vm', 'dedicated-user'] as const) {
+        await expect(runner({ home, isolation })({ instance: INSTANCE, arm: 'full' })).rejects.toThrow(
+          /push access/,
+        );
+      }
+    });
+
     it('is refused when it holds push access, unless that exposure is accepted by name', async () => {
       const home = join(root, 'run-home');
       mkdirSync(join(home, '.ssh'), { recursive: true });
@@ -733,7 +751,7 @@ describe('createProcessRunner', () => {
 
     it('is refused when it does not exist, whatever the isolation', async () => {
       const home = join(root, 'no-such-home');
-      for (const isolation of ['container', 'login-exposure-accepted'] as const) {
+      for (const isolation of ['container', 'vm', 'login-exposure-accepted'] as const) {
         await expect(runner({ home, isolation })({ instance: INSTANCE, arm: 'full' })).rejects.toThrow(
           /ENOENT/,
         );

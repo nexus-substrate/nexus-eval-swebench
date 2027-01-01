@@ -94,7 +94,37 @@ const AGENT_INSTRUCTIONS = [
   '.github/copilot-instructions.md',
 ];
 /** What a home directory named by the caller must not hold unless login exposure is accepted. */
-const PUSH_ACCESS = ['.ssh', '.config/gh', '.git-credentials', '.netrc', '.npmrc', '.aws'];
+const PUSH_ACCESS = [
+  '.ssh',
+  '.config/gh',
+  '.git-credentials',
+  '.config/git/credentials',
+  '.netrc',
+  '.npmrc',
+  '.yarnrc.yml',
+  '.pypirc',
+  '.gem/credentials',
+  '.cargo/credentials',
+  '.cargo/credentials.toml',
+  '.m2/settings.xml',
+  '.aws',
+  '.azure',
+  '.config/gcloud',
+  '.oci',
+  '.config/doctl',
+  '.fly',
+  '.docker/config.json',
+  '.kube',
+  '.terraform.d',
+  '.vault-token',
+  '.gnupg',
+  '.password-store',
+  '.config/op',
+  '.local/share/keyrings',
+  '.config/hub',
+  '.config/glab-cli',
+  '.config/rclone',
+];
 
 const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
 // JSON can write one byte of a patch as six, so the limit leaves room for a full-size patch.
