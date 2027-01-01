@@ -7,6 +7,7 @@ import {
   armModelName,
   buildAblationOutcome,
   buildErroredOutcome,
+  planStatusUnderArm,
   toPredictionsJsonl,
   toRecordsJsonl,
 } from './ablation-record.js';
@@ -342,6 +343,68 @@ describe('write scope and one-task arms in a record', () => {
     });
     expect(failed.record.writeScope).toEqual(scope);
     expect(failed.record.stubbed).toEqual(oneTask.stubbed);
+  });
+});
+
+describe('what a record says regardless of its caller', () => {
+  it('takes the stub list from the arm name, not from the list passed beside it', () => {
+    const lying = { id: 'single-shot', stubbed: [] } as const;
+    const out = buildAblationOutcome({ instanceId: 'a__a-1', arm: lying, result: result(), durationMs: 1 });
+    expect(out.record.stubbed).toEqual(['research', 'plan', 'vote', 'decompose', 'qaReview']);
+    expect(buildErroredOutcome({ instanceId: 'a__a-1', arm: lying, durationMs: 1 }).record.stubbed).toEqual(
+      out.record.stubbed,
+    );
+    const extra = { id: 'full', stubbed: ['vote'] } as const;
+    expect(
+      buildAblationOutcome({ instanceId: 'a__a-1', arm: extra, result: result(), durationMs: 1 }).record
+        .stubbed,
+    ).toEqual([]);
+  });
+
+  it('does not record an approval the stubbed vote gave', () => {
+    const arm = { id: 'single-shot', stubbed: [] } as const;
+    const out = buildAblationOutcome({
+      instanceId: 'a__a-1',
+      arm,
+      result: result({ planStatus: 'approved' as never }),
+      durationMs: 1,
+    });
+    expect(out.record.planStatus).toBe('stubbed');
+  });
+
+  it('refuses an arm name that is not an arm, and a write scope that is not two counts', () => {
+    for (const id of ['constructor', '__proto__', 'toString', 'nope']) {
+      const arm = { id: id as 'full', stubbed: [] };
+      expect(
+        () => buildAblationOutcome({ instanceId: 'a__a-1', arm, result: result(), durationMs: 1 }),
+        id,
+      ).toThrow();
+      expect(() => buildErroredOutcome({ instanceId: 'a__a-1', arm, durationMs: 1 }), id).toThrow();
+    }
+    const arm = { id: 'full', stubbed: [] } as const;
+    for (const bad of [
+      { paths: -1, leftOut: 0 },
+      { paths: 0.5, leftOut: 0 },
+      { paths: 1 },
+      { paths: '1', leftOut: 0 },
+    ]) {
+      expect(() =>
+        buildErroredOutcome({ instanceId: 'a__a-1', arm, durationMs: 1, writeScope: bad as never }),
+      ).toThrow(/two counts/);
+    }
+  });
+
+  it('holds the plan status to the arm', () => {
+    expect(planStatusUnderArm('approved', true)).toBe('stubbed');
+    expect(planStatusUnderArm('stubbed', true)).toBe('stubbed');
+    expect(planStatusUnderArm('empty', true)).toBe('empty');
+    expect(planStatusUnderArm('unapproved', true)).toBe(UNMEASURED);
+    expect(planStatusUnderArm('no_quorum', true)).toBe(UNMEASURED);
+    expect(planStatusUnderArm(UNMEASURED, true)).toBe(UNMEASURED);
+    expect(planStatusUnderArm('stubbed', false)).toBe(UNMEASURED);
+    for (const status of ['approved', 'empty', 'unapproved', 'no_quorum', UNMEASURED] as const) {
+      expect(planStatusUnderArm(status, false)).toBe(status);
+    }
   });
 });
 

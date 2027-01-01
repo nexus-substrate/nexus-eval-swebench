@@ -117,6 +117,40 @@ describe('readOutcome', () => {
     expect(out?.record.voteIterations).toBe(1);
   });
 
+  it('holds what a child says of the plan to what its arm could have done', () => {
+    const ctx = { ...CONTEXT, arm: 'minus-vote' } as const;
+    const said = (planStatus: string) =>
+      readOutcome(written({ arm: 'minus-vote', planStatus }), ctx)?.record.planStatus;
+    // An empty plan is the planner's own report, and the planner is real in this arm.
+    expect(said('empty')).toBe('empty');
+    // A stub that always approves cannot have rejected a plan or missed a quorum.
+    expect(said('unapproved')).toBe(UNMEASURED);
+    expect(said('no_quorum')).toBe(UNMEASURED);
+    expect(said('stubbed')).toBe('stubbed');
+    expect(said('approved')).toBe('stubbed');
+  });
+
+  it('refuses a write scope that is not two counts, and keeps nothing else of one', () => {
+    const text = written();
+    for (const bad of [
+      { paths: -1, leftOut: 0 },
+      { paths: 1, leftOut: Number.NaN },
+      { paths: 1e308, leftOut: 0 },
+      { paths: 1 },
+    ]) {
+      expect(() => readOutcome(text, { ...CONTEXT, writeScope: bad as never })).toThrow(/two counts/);
+    }
+    const extra = readOutcome(text, { ...CONTEXT, writeScope: { paths: 1, leftOut: 0, more: 'x' } as never });
+    expect(extra?.record.writeScope).toEqual({ paths: 1, leftOut: 0 });
+  });
+
+  it('refuses to read an outcome for an arm it does not know', () => {
+    for (const arm of ['constructor', '__proto__', 'toString', 'single-shot', '']) {
+      const text = written({ arm, planStatus: 'approved', voteIterations: 7 });
+      expect(() => readOutcome(text, { ...CONTEXT, arm: arm as 'full' }), arm).toThrow(/does not know/);
+    }
+  });
+
   it('drops fields it does not know and values of the wrong kind', () => {
     const out = readOutcome(
       written({

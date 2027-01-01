@@ -100,6 +100,9 @@ function stubsOf(id: ArmId): Stubs {
 
 /** The stages an arm stubs, without building it. */
 export function stubbedStagesOf(id: ArmId): readonly StubbedStage[] {
+  // Looked up by name in a plain object, so a name that is not an arm must not get as far as the lookup:
+  // `constructor` would come back as an arm that stubs nothing.
+  if (!isArmId(id)) throw new Error('not an arm');
   return Object.keys(stubsOf(id)) as StubbedStage[];
 }
 
@@ -153,6 +156,7 @@ const ONE_TASK_STUBBED: Readonly<Record<OneTaskArmId, readonly OneTaskStubbedSta
 
 /** The stages a one-task arm stubs, without building it. */
 export function oneTaskStubbedStagesOf(id: OneTaskArmId): readonly OneTaskStubbedStage[] {
+  if (!isOneTaskArmId(id)) throw new Error('not a one-task arm');
   return ONE_TASK_STUBBED[id];
 }
 

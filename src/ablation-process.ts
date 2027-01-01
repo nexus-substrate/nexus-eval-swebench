@@ -53,6 +53,8 @@ import {
   assertInstanceId,
   buildErroredOutcome,
   type WriteScope,
+  checkedWriteScope,
+  planStatusUnderArm,
 } from './ablation-record.js';
 import type { RunOptions } from './ablation-runner.js';
 import { type ArmId, isArmId, stubbedStagesOf } from './arms.js';
@@ -524,6 +526,9 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
   if (r['pipelineThrew'] !== (errorStage !== 'none')) return undefined;
 
   const securityRan = flag(r['securityRan']);
+  // A caller's bug, not a bad outcome: the stubs of an unknown arm would read as none.
+  if (typeof context.arm !== 'string' || !isArmId(context.arm))
+    throw new Error('an outcome is read for an arm this runner does not know');
   const stubbed = stubbedStagesOf(context.arm);
   // A stage that was stubbed did not run, whatever the child says of it.
   const voteStubbed = stubbed.includes('vote');
@@ -532,7 +537,7 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
     instanceId: context.instanceId,
     arm: context.arm,
     stubbed,
-    writeScope: context.writeScope ?? UNMEASURED,
+    writeScope: checkedWriteScope(context.writeScope),
     pipelineThrew: r['pipelineThrew'],
     errorStage,
     checkoutRemoved: UNMEASURED,
@@ -543,14 +548,7 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
     disabledClis: UNMEASURED,
     logKept: UNMEASURED,
     pipelineSelfReportedCompleted: flag(r['pipelineSelfReportedCompleted']),
-    // With the vote stubbed no plan was approved; without it, a child cannot claim the vote was stubbed.
-    planStatus: voteStubbed
-      ? planStatus === UNMEASURED
-        ? UNMEASURED
-        : 'stubbed'
-      : planStatus === 'stubbed'
-        ? UNMEASURED
-        : planStatus,
+    planStatus: planStatusUnderArm(planStatus, voteStubbed),
     voteIterations: voteStubbed ? UNMEASURED : count(r['voteIterations']),
     qaIterations: stubbed.includes('qaReview') ? UNMEASURED : count(r['qaIterations']),
     taskCounts: taskCounts(r['taskCounts']),

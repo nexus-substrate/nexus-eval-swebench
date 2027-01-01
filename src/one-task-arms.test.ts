@@ -21,6 +21,7 @@ import {
   isArmId,
   isOneTaskArmId,
   oneTaskStubbedStagesOf,
+  stubbedStagesOf,
   writePathsOf,
 } from './arms.js';
 import type { OneTaskArmId } from './arms.js';
@@ -96,6 +97,16 @@ describe('arms of either kind', () => {
     for (const id of [...ARM_IDS, ...ONE_TASK_ARM_IDS]) expect(isAnyArmId(id), id).toBe(true);
     for (const id of ['', 'nope', 'constructor', '__proto__', 'toString'])
       expect(isAnyArmId(id), id).toBe(false);
+  });
+
+  it('refuses to look up the stubs of a name that is not an arm', () => {
+    for (const id of ['constructor', '__proto__', 'toString', 'hasOwnProperty', '', 'nope']) {
+      expect(() => anyStubbedStagesOf(id as 'full'), id).toThrow();
+      expect(() => stubbedStagesOf(id as 'full'), id).toThrow();
+      expect(() => oneTaskStubbedStagesOf(id as 'single-shot'), id).toThrow();
+    }
+    expect(() => stubbedStagesOf('single-shot' as 'full')).toThrow();
+    expect(() => oneTaskStubbedStagesOf('full' as 'single-shot')).toThrow();
   });
 
   it('gives the stubs of an arm of either kind', () => {
