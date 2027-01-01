@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import { describe, expect, it } from 'vitest';
 
 import { SCORE_READ_HELP, runScoreReadCli } from './ablation-score-read.js';
@@ -19,6 +21,7 @@ const RUNS =
   runsLine('c__c-3', 'full', 'empty_patch') +
   runsLine('a__a-1', 'minus-qa', 'to_score');
 
+const RUNS_SHA = createHash('sha256').update(RUNS).digest('hex');
 const report = (id: string, resolved: boolean): string =>
   JSON.stringify({ [id]: { patch_successfully_applied: true, resolved } });
 const summary = (over: Record<string, unknown> = {}): string =>
@@ -141,12 +144,19 @@ describe('runScoreReadCli', () => {
     expect(await runScoreReadCli(ARGS, w.deps)).toBe(0);
     expect(w.dirs).toEqual(['/lap/verdicts']);
     expect(lines(w.written.get('/lap/verdicts/verdicts.jsonl'))).toEqual([
-      { arm: 'full', instanceId: 'a__a-1', verdict: 'resolved' },
-      { arm: 'full', instanceId: 'b__b-2', verdict: 'patch_did_not_apply' },
+      { arm: 'full', instanceId: 'a__a-1', verdict: 'resolved', runId: 'r1', runsSha256: RUNS_SHA },
+      {
+        arm: 'full',
+        instanceId: 'b__b-2',
+        verdict: 'patch_did_not_apply',
+        runId: 'r1',
+        runsSha256: RUNS_SHA,
+      },
     ]);
     expect(JSON.parse(w.written.get('/lap/verdicts/read-summary.json') ?? '{}')).toEqual({
       arm: 'full',
       runId: 'r1',
+      runsSha256: RUNS_SHA,
       timeoutSeconds: 1800,
       submitted: 2,
       verdicts: { resolved: 1, patch_did_not_apply: 1 },
@@ -200,8 +210,14 @@ describe('runScoreReadCli', () => {
     });
     expect(await runScoreReadCli(ARGS, w.deps)).toBe(3);
     expect(lines(w.written.get('/lap/verdicts/verdicts.jsonl'))).toEqual([
-      { arm: 'full', instanceId: 'a__a-1', verdict: 'error' },
-      { arm: 'full', instanceId: 'b__b-2', verdict: 'patch_did_not_apply' },
+      { arm: 'full', instanceId: 'a__a-1', verdict: 'error', fault: true, runId: 'r1', runsSha256: RUNS_SHA },
+      {
+        arm: 'full',
+        instanceId: 'b__b-2',
+        verdict: 'patch_did_not_apply',
+        runId: 'r1',
+        runsSha256: RUNS_SHA,
+      },
     ]);
   });
 
@@ -211,8 +227,14 @@ describe('runScoreReadCli', () => {
     expect(await runScoreReadCli(ARGS, outside.deps)).toBe(3);
     expect(outside.reads.map(([path]) => path)).not.toContain(`${TASKS}/a__a-1/report.json`);
     expect(lines(outside.written.get('/lap/verdicts/verdicts.jsonl'))).toEqual([
-      { arm: 'full', instanceId: 'a__a-1', verdict: 'error' },
-      { arm: 'full', instanceId: 'b__b-2', verdict: 'patch_did_not_apply' },
+      { arm: 'full', instanceId: 'a__a-1', verdict: 'error', fault: true, runId: 'r1', runsSha256: RUNS_SHA },
+      {
+        arm: 'full',
+        instanceId: 'b__b-2',
+        verdict: 'patch_did_not_apply',
+        runId: 'r1',
+        runsSha256: RUNS_SHA,
+      },
     ]);
     expect(JSON.parse(outside.written.get('/lap/verdicts/read-summary.json') ?? '{}')).toMatchObject({
       faults: [{ instanceId: 'a__a-1', reason }],
@@ -244,22 +266,29 @@ describe('runScoreReadCli', () => {
     });
     expect(await runScoreReadCli(swap('--arm', 'minus-qa'), w.deps)).toBe(0);
     expect(lines(w.written.get('/lap/verdicts/verdicts.jsonl'))).toEqual([
-      { arm: 'minus-qa', instanceId: 'a__a-1', verdict: 'resolved' },
+      { arm: 'minus-qa', instanceId: 'a__a-1', verdict: 'resolved', runId: 'r1', runsSha256: RUNS_SHA },
     ]);
   });
 
   it.each(ONE_TASK_ARM_IDS)('reads the verdicts of the one-task arm %s', async (arm) => {
     const model = `nexus-agents+${arm}`;
     const dir = `${RUN}/logs/run_evaluation/r1/${model}/a__a-1`;
+    const runs = RUNS + runsLine('a__a-1', arm, 'to_score') + runsLine('b__b-2', arm, 'refused');
     const w = world({
-      '/lap/runs.jsonl': RUNS + runsLine('a__a-1', arm, 'to_score') + runsLine('b__b-2', arm, 'refused'),
+      '/lap/runs.jsonl': runs,
       [`${RUN}/${model}.r1.json`]: summary({ error_ids: [], submitted_ids: ['a__a-1'] }),
       [`${dir}/report.json`]: report('a__a-1', true),
     });
     expect(await runScoreReadCli(swap('--arm', arm), w.deps)).toBe(0);
     // The refused run was never submitted, so it has no verdict here.
     expect(lines(w.written.get('/lap/verdicts/verdicts.jsonl'))).toEqual([
-      { arm, instanceId: 'a__a-1', verdict: 'resolved' },
+      {
+        arm,
+        instanceId: 'a__a-1',
+        verdict: 'resolved',
+        runId: 'r1',
+        runsSha256: createHash('sha256').update(runs).digest('hex'),
+      },
     ]);
   });
 
@@ -273,6 +302,8 @@ describe('runScoreReadCli', () => {
       instanceId: 'b__b-2',
       verdict: 'timeout',
       fromPatchWritableLog: true,
+      runId: 'r1',
+      runsSha256: RUNS_SHA,
     });
     const other = world(files);
     await runScoreReadCli(swap('--timeout', '60'), other.deps);

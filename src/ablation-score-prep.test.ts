@@ -119,7 +119,11 @@ describe('runScorePrepCli', () => {
     const runs = (w.files.get('/lap/scoring/runs.jsonl') ?? '')
       .split('\n')
       .filter((row) => row !== '')
-      .map((row) => JSON.parse(row) as { instanceId: string; arm: string; state: string });
+      .map(
+        (row) =>
+          JSON.parse(row) as { instanceId: string; arm: string; state: string; outcomesSha256: string },
+      );
+    expect(runs.every((run) => run.outcomesSha256 === sha(OUTCOMES))).toBe(true);
     expect(runs.map((run) => `${run.arm}/${run.instanceId}/${run.state}`)).toEqual([
       'full/a__a-1/to_score',
       'full/b__b-2/empty_patch',
@@ -130,17 +134,19 @@ describe('runScorePrepCli', () => {
     expect(summary).toEqual({
       outcomesSha256: sha(OUTCOMES),
       fingerprintChecked: true,
-      states: { to_score: 2, empty_patch: 1, refused: 0, unscored: 0, not_run: 1 },
+      states: { to_score: 2, empty_patch: 1, refused: 0, not_started: 0, unscored: 0, not_run: 1 },
       statesByArm: {
-        full: { to_score: 1, empty_patch: 1, refused: 0, unscored: 0, not_run: 0 },
-        'minus-qa': { to_score: 1, empty_patch: 0, refused: 0, unscored: 0, not_run: 1 },
+        full: { to_score: 1, empty_patch: 1, refused: 0, not_started: 0, unscored: 0, not_run: 0 },
+        'minus-qa': { to_score: 1, empty_patch: 0, refused: 0, not_started: 0, unscored: 0, not_run: 1 },
       },
       refusedInstances: [],
       faultCount: 0,
       faults: [],
     });
-    expect(w.printed.join('')).toMatch(/to_score 2, empty_patch 1, refused 0, unscored 0, not_run 1/);
-    expect(w.printed.join('')).not.toMatch(/compare arms/);
+    expect(w.printed.join('')).toMatch(
+      /to_score 2, empty_patch 1, refused 0, not_started 0, unscored 0, not_run 1/,
+    );
+    expect(w.printed.join('')).not.toMatch(/refusedInstances/);
   });
 
   it('counts refusals by arm and names the instances arms cannot be compared on', async () => {
@@ -168,8 +174,8 @@ describe('runScorePrepCli', () => {
     expect([...w.files.keys()]).toContain('/lap/scoring/predictions-single-shot.jsonl');
     const summary = JSON.parse(w.files.get('/lap/scoring/summary.json') ?? '{}') as Record<string, unknown>;
     expect(summary['statesByArm']).toEqual({
-      full: { to_score: 2, empty_patch: 0, refused: 0, unscored: 0, not_run: 0 },
-      'single-shot': { to_score: 1, empty_patch: 0, refused: 1, unscored: 0, not_run: 0 },
+      full: { to_score: 2, empty_patch: 0, refused: 0, not_started: 0, unscored: 0, not_run: 0 },
+      'single-shot': { to_score: 1, empty_patch: 0, refused: 1, not_started: 0, unscored: 0, not_run: 0 },
     });
     expect(summary['refusedInstances']).toEqual(['b__b-2']);
     expect(w.printed.join('')).toMatch(/refused: full 0, single-shot 1\. 1 instance\(s\)/);

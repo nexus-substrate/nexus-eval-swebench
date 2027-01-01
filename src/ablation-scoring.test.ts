@@ -163,6 +163,34 @@ describe('rebuildFromOutcomes', () => {
     expect(recordsOf(out)[0]?.['refusedFor']).toBe('unmeasured');
   });
 
+  const NOT_STARTED = { ...REFUSED, errorStage: 'prepare', refusedFor: 'unmeasured' } as const;
+
+  it('marks a run whose checkout could not be made as not started, not as an empty patch', () => {
+    const out = rebuild(line('a__a-1', 'full', '', NOT_STARTED));
+    expect(state(out, 'a__a-1', 'full')).toEqual({ instanceId: 'a__a-1', arm: 'full', state: 'not_started' });
+    expect(recordsOf(out)[0]).toMatchObject({ preScore: 'not_started', errorStage: 'prepare' });
+  });
+
+  it.each([
+    ['carries a patch', 'p', { patchStatus: 'changes' }, /carries a patch/],
+    ['says it produced no changes', '', { patchStatus: 'no_changes' }, /went on/],
+    ['gives a patch size', '', { patchBytes: 9 }, /went on/],
+    ['has a plan', '', { planStatus: 'approved' }, /went on/],
+  ] as const)('does not take a run as not started from a line that %s', (_name, patch, over, reason) => {
+    const out = rebuild(line('a__a-1', 'full', patch, { ...NOT_STARTED, ...over }));
+    expect(state(out, 'a__a-1', 'full')).toMatchObject({ state: 'unscored', reason });
+  });
+
+  it('says of an empty patch whether the run was cut off, and by what', () => {
+    const of = (errorStage: unknown) =>
+      state(rebuild(line('a__a-1', 'full', '', { errorStage })), 'a__a-1', 'full');
+    expect(of('pipeline')).toMatchObject({ state: 'empty_patch', cutOffBy: 'pipeline' });
+    expect(of('timeout')).toMatchObject({ state: 'empty_patch', cutOffBy: 'timeout' });
+    for (const other of ['none', 'SECRET-MARK', 7]) {
+      expect(of(other)).toEqual({ instanceId: 'a__a-1', arm: 'full', state: 'empty_patch' });
+    }
+  });
+
   it('takes the one-task arms, and sends their patches to scoring under their own names', () => {
     const arms: ArmId[] = ['minus-decompose', 'worker-verifier', 'single-shot'];
     const out = rebuild(arms.map((arm) => line('a__a-1', arm, `p-${arm}`)).join(''), {
@@ -459,7 +487,14 @@ describe('rebuildFromOutcomes', () => {
 
 describe('verdicts', () => {
   it('names every state a run can be in before scoring, and every verdict after', () => {
-    expect(PRE_SCORE_STATES).toEqual(['to_score', 'empty_patch', 'refused', 'unscored', 'not_run']);
+    expect(PRE_SCORE_STATES).toEqual([
+      'to_score',
+      'empty_patch',
+      'refused',
+      'not_started',
+      'unscored',
+      'not_run',
+    ]);
     expect(SCORE_VERDICTS).toEqual([
       'resolved',
       'unresolved',
@@ -469,6 +504,7 @@ describe('verdicts', () => {
       'error',
       'unusable_task',
       'refused',
+      'not_started',
       'unscored',
       'not_run',
     ]);

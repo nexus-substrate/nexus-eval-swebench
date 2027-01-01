@@ -6,7 +6,7 @@ project, and no patch has been scored. The tool's behaviour described here was
 read from its source at one commit and not tried. Several steps have no command
 of ours yet and are marked **not built**; until they are, this cannot be
 followed end to end. Read `docs/ablation-scoring-design.md` first: it gives the
-reasons, and this file only orders steps 3 to 7 of its plan.
+reasons, and this file only orders steps 3 to 8 of its plan.
 
 It takes over where `docs/ablation-vm-runbook.md` ends, after "Getting the
 results ready for scoring" has written `~/ablation/pilot-scoring/` on the laptop.
@@ -185,6 +185,10 @@ whose image is missing or whose tests need the network: the network is not
 opened for it. **No agent patch is scored until this step has passed for the
 tasks that remain.**
 
+Write the ids whose reference fix passed into a file now, one per line
+(`~/ablation/pilot-usable.txt`), before any patch is scored, so that no verdict
+can influence the list. S9 reads it.
+
 ## S7. Score one arm at a time
 
 Copy one arm's `predictions-<arm>.jsonl` from `~/ablation/pilot-scoring/` to the
@@ -212,7 +216,9 @@ change the images, the tool or the rows file under the next arm, and could make
 any check run inside the machine say what it liked.
 
 If an image's digest has changed since S4, stop: revert to `clean`, and only
-then open the network, fetch, close it, take a new `clean` and do S6 again.
+then open the network, fetch, close it, take a new `clean` and do S6 again. Then
+score every arm again, those already scored included, as under "Scoring again"
+in S8: their verdicts were made on other images.
 
 ## S8. Bring the run out and read it, on the laptop
 
@@ -240,7 +246,7 @@ reads as an error, and a run that lost its summary cannot be read at all. Then, 
 node ~/nexus-eval-swebench/dist/ablation-score-read-main.js \
   --run-dir "$dest" --run-id <arm>-<date>-1 --arm <arm> \
   --runs ~/ablation/pilot-scoring/runs.jsonl --timeout 1800 \
-  --out ~/ablation/pilot-verdicts-<arm>
+  --out ~/ablation/pilot-verdicts-<arm>-1
 ```
 
 Give `--timeout` the same number the run was given. This command has been run
@@ -249,15 +255,65 @@ for a run that was never submitted.
 
 A task that was dropped at S6 but is marked `to_score` in `runs.jsonl` was not
 given to the tool, so it has no files: the reader gives it `error` with a
-fault and exits 3. Nothing writes `unusable_task` yet; note those tasks by hand.
+fault and exits 3. That fault is expected, and S9 reports the task as
+`unusable_task`. Look up every other fault in `read-summary.json` before going
+on: a lost file or an id left out of `--instance_ids` looks like a failed patch.
+
+**Scoring again.** When a fault of the machine spoiled a run, decide before
+looking at any total, and score every arm again on all its tasks, from S7, under
+new run ids. Scoring only the tasks or the arm that did badly gives them another
+try. Keep the discarded run and report that it happened. The number at the end
+of a run id and of the directories in S8 and S9 is the attempt: raise it for
+every arm at once. S9 prints the run id each arm's verdicts came from; check
+that they are all of the same attempt.
 
 When the last arm is out, revert the scoring machine to `clean` once more.
 
+## S9. Join and count, on the laptop
+
+Give the command the file of usable ids from S6 and the verdicts of every arm
+that had a patch to score. An instance that is not in the file of usable ids is
+left out of every arm.
+
+```sh
+node ~/nexus-eval-swebench/dist/ablation-score-table-main.js \
+  --runs ~/ablation/pilot-scoring/runs.jsonl \
+  --verdicts ~/ablation/pilot-verdicts-full-1/verdicts.jsonl \
+  --verdicts ~/ablation/pilot-verdicts-minus-qa-1/verdicts.jsonl \
+  --usable ~/ablation/pilot-usable.txt --out ~/ablation/pilot-table-1
+```
+
+**It has been run on made-up files only.** The rules were fixed before any patch
+was scored:
+
+- An instance counts only when every arm was measured on it. One that is
+  unusable, or that is `refused`, `not_started`, `unscored` or `not_run` in any
+  arm, is left out of every arm and listed with the reason.
+- On an instance that counts, anything but `resolved` counts against the arm,
+  an `error` and a run that was cut off included. A patch can cause an error
+  and an arm can run into its time limit, so leaving these out would let an arm
+  drop its own failures.
+
+Both rules have a price, and the output shows it:
+
+- Leaving an instance out can take a win from another arm. A batch that was
+  stopped does this, and so could a file altered on the run machine. Read what
+  was left out, and the number of resolved patches that went with it.
+- A machine's fault, or a login or quota that ran out during the batch, counts
+  against an arm like a failure of its own. Errors and runs that were cut off
+  are printed under each total, but they do not show every outage: the pipeline
+  goes on when a call to a model fails, and such a run ends as an empty patch
+  whose cause is not known. An arm with many more of any of these than another
+  is a reason to look into the batch and run it again, not a result.
+
+A verdict is counted only with the batch it was read for, told by the
+fingerprint of its results file. Exit 3 means an
+instance was left out, or a scoring fault counts in a total. For every two arms
+it also prints how they did instance by instance.
+
 ## What this does not give you
 
-- **A table.** Nothing joins the verdicts to the runs that were not submitted
-  (`empty_patch`, `refused`, `unscored`, `not_run`), drops unusable tasks and
-  tasks refused in any arm from every arm, or compares arms. Not built.
+- **A conclusion.** The table counts. It gives no rate, no interval and no test.
 - **Proof that a resolved verdict is true.** Grading reads test output that the
   patch's own code can write. A patch that forges passing output cannot be
   told from one that passes.
