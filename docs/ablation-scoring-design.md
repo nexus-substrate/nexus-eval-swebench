@@ -1,7 +1,14 @@
 # Scoring ablation patches: a design note
 
-**Status: a plan. Nothing here is built and no command on this page has been
-run.** What this page says about this repository was checked against its code.
+**Status: a plan, with its first two steps built. No scoring has been done and
+no command of the evaluation tool has been run.** Steps 1 and 2 exist as
+`nexus-eval-ablation-score-prep` (`src/ablation-score-prep.ts`, with the checks
+in `src/ablation-scoring.ts`): it reads `outcomes.jsonl`, takes the batch from
+the caller's own task file, and writes the predictions to score, a short
+checked record per run, and the state of every run. It has been run on made-up
+files only, never on a batch's results. The records it writes hold a few
+checked fields, not the whole record of a run; a join to the full records is
+not built. What this page says about this repository was checked against its code.
 What it says about the evaluation tool and the dataset was read on web pages on
 2027-01-01 and not tried. Every step of the plan that leans on that tool (what
 it names its directories, whether it can pull by digest, refuse to build, load
@@ -100,8 +107,8 @@ first run or a resumed one.
    comes out of the same machine in the same copy, so a match shows the files
    agree with each other, not that nothing altered them. The predictions given
    to scoring, and the records joined to at the end, are rebuilt on the laptop
-   from `outcomes.jsonl`, not taken from the files that came out beside it. No
-   command does that rebuild today; it is to be built.
+   from `outcomes.jsonl`, not taken from the files that came out beside it. The predictions are rebuilt by `nexus-eval-ablation-score-prep`; the full
+   records are not, and it writes a short checked record instead.
 2. **Check the file's shape.** In this repository's own code, before any other
    tool reads it: the three fields and no others; an instance id from the
    batch's task list; a `model_name_or_path` that is exactly the name this
@@ -182,10 +189,10 @@ is up to six patches (an empty one is not scored) plus three reference runs.
    code at one commit,
    image existence and size by asking the registry. Write them into this note.
    No run.
-2. Build the rebuild from `outcomes.jsonl` (step 1), the predictions check
-   (step 2) and the record reader (steps 7 and 8)
-   in this repository, with tests against made-up reports, including the empty
-   and unreadable cases. No Docker needed.
+2. Build the rebuild from `outcomes.jsonl` (step 1) and the predictions check
+   (step 2): done. Build the record reader (steps 7 and 8) in this repository,
+   with tests against made-up reports, including the empty and unreadable
+   cases, once the report's form is confirmed at one commit. No Docker needed.
 3. Write the scoring machine's steps into a runbook, as a draft.
 4. The owner carries out the reference-fix run by hand.
 5. Only then score pilot patches, if a pilot has produced any.
