@@ -67,6 +67,21 @@ describe('parseJob', () => {
 });
 
 describe('runJob', () => {
+  it('hands a one-task arm the write paths of its job', async () => {
+    const run = vi.fn<RunPipeline>(async (task, set) => {
+      const tasks = await set.decompose(await set.plan(task, ''));
+      return { ...result(), tasks: tasks.map((t) => ({ ...t, status: 'done' as const })) };
+    });
+    const out = await runJob(parseJob({ ...JOB, arm: 'single-shot', writePaths: ['src', 'a.py'] }), {
+      buildStages: () => STAGES,
+      run,
+      directory: '/work/checkout',
+    });
+    const made = await (run.mock.calls[0]?.[1] as DevPipelineStages).decompose('x');
+    expect(made[0]?.writeTargets).toEqual({ kind: 'workspace-relative', paths: ['src', 'a.py'] });
+    expect(out.record.arm).toBe('single-shot');
+  });
+
   it('builds the stages on the given directory and runs the arm there', async () => {
     const buildStages = vi.fn((_config: AgentExecutorConfig) => STAGES);
     const run = vi.fn<RunPipeline>(() => Promise.resolve(result()));

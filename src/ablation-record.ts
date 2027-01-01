@@ -97,6 +97,10 @@ export interface WriteScope {
   readonly leftOut: number;
 }
 
+/** Why a run was refused before it started. */
+export const REFUSAL_REASONS = ['agent_settings', 'no_write_path', 'too_many_write_paths'] as const;
+export type RefusalReason = (typeof REFUSAL_REASONS)[number];
+
 export interface AblationRecord {
   readonly instanceId: string;
   readonly arm: AnyArmId;
@@ -108,6 +112,14 @@ export interface AblationRecord {
    * written before this field existed, where it is absent.
    */
   readonly writeScope: WriteScope | Unmeasured;
+  /**
+   * Why the parent refused to start the run, when it did. Unmeasured for a run
+   * that was not refused, and absent from a record written before this field
+   * existed. A refused run has an empty patch like a run that produced none:
+   * a table must count refusals by arm and compare arms only on instances
+   * that ran in all of them.
+   */
+  readonly refusedFor: RefusalReason | Unmeasured;
   /** True when the checkout or the pipeline threw and there is no result. */
   readonly pipelineThrew: boolean;
   /** Where it threw. A category only; the error text is never kept. */
@@ -288,6 +300,7 @@ export function buildAblationOutcome(input: RecordInput): AblationOutcome {
     arm: arm.id,
     stubbed,
     writeScope: checkedWriteScope(input.writeScope),
+    refusedFor: UNMEASURED,
     pipelineThrew: false,
     errorStage: 'none',
     checkoutRemoved: UNMEASURED,
@@ -325,8 +338,27 @@ export function buildAblationOutcome(input: RecordInput): AblationOutcome {
  * prediction, an empty one, so it is scored as not resolved and not left out.
  * The error text is not kept: it can carry host paths.
  */
+/** A refusal has a reason from the list, and nothing else has one. Anything else is a bug in the caller. */
+function refusal(
+  stage: ErrorStage | undefined,
+  reason: RefusalReason | undefined,
+): RefusalReason | Unmeasured {
+  if (stage !== 'refused') {
+    if (reason !== undefined) throw new Error('only a refused run has a reason for the refusal');
+    return UNMEASURED;
+  }
+  if (reason === undefined || !(REFUSAL_REASONS as readonly string[]).includes(reason)) {
+    throw new Error('a refused run needs a reason from the list');
+  }
+  return reason;
+}
+
 export function buildErroredOutcome(
-  input: RunIdentity & { readonly stage?: Exclude<ErrorStage, 'none'> },
+  input: RunIdentity & {
+    readonly stage?: Exclude<ErrorStage, 'none'>;
+    /** Given with the stage `refused` and with no other. */
+    readonly refusedFor?: RefusalReason;
+  },
 ): AblationOutcome {
   const { instanceId, arm, durationMs } = input;
   assertInstanceId(instanceId);
@@ -335,6 +367,7 @@ export function buildErroredOutcome(
     arm: arm.id,
     stubbed: [...anyStubbedStagesOf(arm.id)],
     writeScope: checkedWriteScope(input.writeScope),
+    refusedFor: refusal(input.stage, input.refusedFor),
     pipelineThrew: true,
     errorStage: input.stage ?? 'pipeline',
     checkoutRemoved: UNMEASURED,

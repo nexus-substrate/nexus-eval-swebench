@@ -23,7 +23,7 @@
 
 import type { DevPipelineStages, PipelineTask } from 'nexus-agents';
 
-/** The arms a batch can run. The one-task arms further down are built here and not yet run by anything. */
+/** The arms a batch can run. The one-task arms further down are not among them. */
 export const ARM_IDS = ['full', 'minus-research', 'minus-vote', 'minus-qa'] as const;
 export type ArmId = (typeof ARM_IDS)[number];
 
@@ -129,8 +129,8 @@ export function buildAblationArm(id: ArmId, real: DevPipelineStages, ack: typeof
 // ---------------------------------------------------------------------------
 // One-task arms. See docs/ablation-arms-design.md.
 //
-// These are built here and wired to nothing: no command accepts them, a record
-// cannot yet name their stubs or the paths they were given, and none has run.
+// The process runner can run these, and a record can describe them, but no
+// command accepts them, and none has run.
 // ---------------------------------------------------------------------------
 
 /**

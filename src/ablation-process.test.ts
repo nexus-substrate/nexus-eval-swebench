@@ -23,6 +23,8 @@ import {
   createProcessRunner,
   findAgentFiles,
   readOutcome,
+  MAX_TOP_LEVEL_NAMES,
+  topLevelWritePaths,
 } from './ablation-process.js';
 import { MAX_WRITE_PATHS } from './arms.js';
 import type { SweBenchInstance } from './types.js';
@@ -413,6 +415,59 @@ describe('switching CLI slots off', () => {
   });
 });
 
+describe('topLevelWritePaths', () => {
+  let dir = '';
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ablation-top-level-'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('takes plain files and directories, and counts every other name as left out', () => {
+    mkdirSync(join(dir, 'src'));
+    mkdirSync(join(dir, '.git'));
+    writeFileSync(join(dir, 'README.md'), 'x');
+    symlinkSync('/etc', join(dir, 'to-dir'));
+    symlinkSync(join(dir, 'README.md'), join(dir, 'to-file'));
+    symlinkSync(join(dir, 'gone'), join(dir, 'dangling'));
+    expect(topLevelWritePaths(dir)).toEqual({
+      paths: ['README.md', 'src'],
+      scope: { paths: 2, leftOut: 4 },
+      more: false,
+    });
+  });
+
+  it('leaves out a name that is not text, so that every name read is accounted for', () => {
+    writeFileSync(join(dir, 'ok'), 'x');
+    writeFileSync(Buffer.concat([Buffer.from(`${dir}/`), Buffer.from([0xff])]), 'x');
+    writeFileSync(Buffer.concat([Buffer.from(`${dir}/`), Buffer.from([0xfe])]), 'x');
+    writeFileSync(Buffer.concat([Buffer.from(`${dir}/a`), Buffer.from([0xc0, 0x80])]), 'x');
+    writeFileSync(join(dir, '\ufffd'), 'x');
+    const listed = topLevelWritePaths(dir);
+    // A real replacement character is a name like any other; the three that only decode to one are not taken.
+    expect(listed.paths).toEqual(['ok', '\ufffd']);
+    expect(listed.scope).toEqual({ paths: 2, leftOut: 3 });
+  });
+
+  it('gives no path for an empty checkout', () => {
+    expect(topLevelWritePaths(dir)).toEqual({ paths: [], scope: { paths: 0, leftOut: 0 }, more: false });
+  });
+
+  it('does not list a checkout with more names than the limit', () => {
+    for (let n = 0; n <= MAX_TOP_LEVEL_NAMES; n += 1) writeFileSync(join(dir, `f${String(n)}`), '');
+    expect(topLevelWritePaths(dir)).toEqual({
+      paths: [],
+      scope: { paths: 0, leftOut: MAX_TOP_LEVEL_NAMES },
+      more: true,
+    });
+    rmSync(join(dir, 'f0'));
+    const atLimit = topLevelWritePaths(dir);
+    expect(atLimit.more).toBe(false);
+    expect(atLimit.paths).toHaveLength(MAX_TOP_LEVEL_NAMES);
+  });
+});
+
 describe('findAgentFiles', () => {
   it('tells settings that can run code from instruction files', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ablation-agent-files-'));
@@ -614,6 +669,7 @@ describe('createProcessRunner', () => {
       const { out, job } = await seen(() => run({ instance: INSTANCE, arm: 'single-shot' }));
       expect(job).toBeUndefined();
       expect(out.record.errorStage).toBe('refused');
+      expect(out.record.refusedFor).toBe('no_write_path');
       expect(out.record.pipelineThrew).toBe(true);
       expect(out.record.writeScope).toEqual({ paths: 0, leftOut: 1 });
       expect(out.prediction.model_patch).toBe('');
@@ -626,7 +682,44 @@ describe('createProcessRunner', () => {
       const { out, job } = await seen(() => run({ instance: INSTANCE, arm: 'minus-decompose' }));
       expect(job).toBeUndefined();
       expect(out.record.errorStage).toBe('refused');
+      expect(out.record.refusedFor).toBe('too_many_write_paths');
       expect(out.record.writeScope).toEqual({ paths: MAX_WRITE_PATHS + 1, leftOut: 0 });
+    });
+
+    it('runs a checkout with exactly as many names as a task may be given', async () => {
+      const most = Array.from({ length: MAX_WRITE_PATHS }, (_, n) => `f${String(n)}.py`);
+      const run = runner({ clone: cloneWith(most), childEntry: child(CLAIMS) });
+      const { out, job } = await seen(() => run({ instance: INSTANCE, arm: 'single-shot' }));
+      expect((job?.['writePaths'] as unknown[]).length).toBe(MAX_WRITE_PATHS);
+      expect(out.record.errorStage).toBe('none');
+      expect(out.record.refusedFor).toBe(UNMEASURED);
+      expect(out.record.writeScope).toEqual({ paths: MAX_WRITE_PATHS, leftOut: 0 });
+    });
+
+    it('keeps the write scope when the run is refused for agent settings', async () => {
+      const run = runner({ clone: cloneWith(['a.py', '.mcp.json']), childEntry: child(CLAIMS) });
+      const { out, job } = await seen(() => run({ instance: INSTANCE, arm: 'single-shot' }));
+      expect(job).toBeUndefined();
+      expect(out.record.refusedFor).toBe('agent_settings');
+      expect(out.record.writeScope).toEqual({ paths: 2, leftOut: 0 });
+    });
+
+    it('keeps the write scope when the child times out', async () => {
+      const run = runner({
+        clone: cloneWith(['a.py']),
+        childEntry: child('await new Promise(() => setInterval(() => {}, 1000));'),
+        timeoutMs: 300,
+      });
+      const out = await run({ instance: INSTANCE, arm: 'worker-verifier' });
+      expect(out.record.errorStage).toBe('timeout');
+      expect(out.record.refusedFor).toBe(UNMEASURED);
+      expect(out.record.writeScope).toEqual({ paths: 1, leftOut: 0 });
+    });
+
+    it('takes no count of tasks that is not one task, none included', async () => {
+      const NONE = CLAIMS.replace('done: 5', 'done: 0');
+      const run = runner({ clone: cloneWith(['a.py']), childEntry: child(NONE) });
+      expect((await run({ instance: INSTANCE, arm: 'minus-decompose' })).record.taskCounts).toBe(UNMEASURED);
     });
 
     it('sends no write paths, and records no write scope, for an arm that is not a one-task arm', async () => {

@@ -24,7 +24,7 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createWriteStream, existsSync, readdirSync } from 'node:fs';
+import { createWriteStream, existsSync, opendirSync, readdirSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -55,6 +55,7 @@ import {
   type WriteScope,
   checkedWriteScope,
   planStatusUnderArm,
+  type RefusalReason,
 } from './ablation-record.js';
 import type { RunOptions } from './ablation-runner.js';
 import {
@@ -491,7 +492,11 @@ function taskCounts(value: unknown): TaskCounts | Unmeasured {
   return counts;
 }
 
-/** With decompose stubbed there was one task. Counts that say otherwise are not taken. */
+/**
+ * With decompose stubbed there is at most one task. Counts of more are not
+ * taken, and neither are counts of none: a run that stopped before its one
+ * task then reads as unmeasured, not as a count of zero.
+ */
 function oneTask(counts: TaskCounts | Unmeasured): TaskCounts | Unmeasured {
   if (counts === UNMEASURED) return UNMEASURED;
   const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
@@ -558,6 +563,8 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
     arm: context.arm,
     stubbed,
     writeScope: checkedWriteScope(context.writeScope),
+    // A child cannot refuse a run: only the parent does, before a child exists.
+    refusedFor: UNMEASURED,
     pipelineThrew: r['pipelineThrew'],
     errorStage,
     checkoutRemoved: UNMEASURED,
@@ -633,16 +640,48 @@ export function findAgentFiles(directory: string): { settings: string[]; instruc
   return { settings: present(AGENT_SETTINGS), instructions: present(AGENT_INSTRUCTIONS) };
 }
 
+/** The most top-level names read from a checkout. One with more is refused without reading the rest. */
+export const MAX_TOP_LEVEL_NAMES = 4096;
+
 /**
  * The names at the top of a checkout that a one-task arm's task may write, and
- * how many were left out. Only plain files and directories are taken: a link,
- * or anything else, is counted as left out and never followed.
+ * how many were left out.
+ *
+ * Only plain files and directories are taken: a link, or anything else, is left
+ * out and never followed. So is a name that is not text: it is read as bytes,
+ * and one that does not come back the same from UTF-8 is not taken, since two
+ * such names could otherwise read as one that is on no disk. Every name read
+ * is either a path or counted as left out.
+ *
+ * A checkout with more than {@link MAX_TOP_LEVEL_NAMES} names is not listed:
+ * `more` is then true, no path is given, and the counts say only that the
+ * limit was passed.
  */
-export function topLevelWritePaths(directory: string): { paths: string[]; scope: WriteScope } {
-  const entries = readdirSync(directory, { withFileTypes: true });
-  const taken = entries.filter((entry) => entry.isFile() || entry.isDirectory()).map((entry) => entry.name);
-  const { paths, leftOut } = writePathsOf(taken);
-  return { paths, scope: { paths: paths.length, leftOut: leftOut + (entries.length - taken.length) } };
+export function topLevelWritePaths(directory: string): {
+  paths: string[];
+  scope: WriteScope;
+  more: boolean;
+} {
+  // Counted first, stopping just past the limit, so a checkout of a million names costs a few thousand reads.
+  let count = 0;
+  const dir = opendirSync(directory);
+  try {
+    while (count <= MAX_TOP_LEVEL_NAMES && dir.readSync() !== null) count += 1;
+  } finally {
+    dir.closeSync();
+  }
+  if (count > MAX_TOP_LEVEL_NAMES) {
+    return { paths: [], scope: { paths: 0, leftOut: MAX_TOP_LEVEL_NAMES }, more: true };
+  }
+  const names: string[] = [];
+  const entries = readdirSync(directory, { withFileTypes: true, encoding: 'buffer' });
+  for (const entry of entries) {
+    if (!entry.isFile() && !entry.isDirectory()) continue;
+    const name = entry.name.toString('utf8');
+    if (Buffer.from(name, 'utf8').equals(entry.name)) names.push(name);
+  }
+  const { paths } = writePathsOf(names);
+  return { paths, scope: { paths: paths.length, leftOut: entries.length - paths.length }, more: false };
 }
 
 /** Returns a function that runs one instance through one arm in a process of its own. */
@@ -679,12 +718,15 @@ export function createProcessRunner(
     });
     const kept = (logKept: boolean | undefined): Partial<AblationRecord> =>
       logKept === undefined ? {} : { logKept };
-    const errored = (stage: 'prepare' | 'timeout' | 'refused', writeScope?: WriteScope): AblationOutcome =>
+    const errored = (
+      stage: 'prepare' | 'timeout' | RefusalReason,
+      writeScope?: WriteScope,
+    ): AblationOutcome =>
       buildErroredOutcome({
         instanceId,
         arm: { id: arm, stubbed: anyStubbedStagesOf(arm) },
         durationMs: now() - started,
-        stage,
+        ...(stage === 'prepare' || stage === 'timeout' ? { stage } : { stage: 'refused', refusedFor: stage }),
         ...(writeScope !== undefined ? { writeScope } : {}),
       });
 
@@ -728,13 +770,13 @@ export function createProcessRunner(
       const writable = isOneTaskArmId(arm) ? topLevelWritePaths(cloned.directory) : undefined;
       const scope = writable?.scope;
       if (agentFiles.settings.length > 0) {
-        outcome = stamp(errored('refused', scope), { agentFiles: found });
-      } else if (
-        writable !== undefined &&
-        (writable.paths.length === 0 || writable.paths.length > MAX_WRITE_PATHS)
-      ) {
-        // No path to give the one task, or more than it may be given: the arm cannot run on this checkout.
-        outcome = stamp(errored('refused', scope), { agentFiles: found });
+        outcome = stamp(errored('agent_settings', scope), { agentFiles: found });
+      } else if (writable !== undefined && (writable.more || writable.paths.length > MAX_WRITE_PATHS)) {
+        // More than the one task may be given. The list is not cut to fit.
+        outcome = stamp(errored('too_many_write_paths', scope), { agentFiles: found });
+      } else if (writable?.paths.length === 0) {
+        // No path to give the one task: the arm cannot run on this checkout.
+        outcome = stamp(errored('no_write_path', scope), { agentFiles: found });
       } else {
         for (const path of [dirs.data, dirs.tmp, ...(config.home === undefined ? [dirs.home] : [])]) {
           await mkdir(path, { mode: 0o700 });

@@ -7,8 +7,10 @@ not reachable from any command: the batch command and the scoring commands
 still accept only the four older arms. Underneath them the process runner can
 now run one. Before any agent starts, the parent process lists the checkout's
 top-level names (plain files and directories only; a link is left out),
-decides the write paths, and refuses the run, recording why, when there is no
-path or more than the limit. It passes the paths to the child and records the
+works out the write paths, and refuses the run when there is no path or more
+than the limit, recording which of the two it was. A name that is not text is
+left out, and a checkout with more than 4096 top-level names is refused without
+being listed. It passes the paths to the child and records the
 write scope itself (how many paths, how many names left out); that field is
 never taken from the child. With decompose stubbed the record takes a task
 count only when it is one task. A record's stub list comes
@@ -167,6 +169,21 @@ approved plan. Research, plan and vote are real.
   vote stub marks it approved inside the pipeline. No stage cleans task text in
   any arm, so the trust level does not change, but nothing has looked at the
   text either. The runs stay inside the machine the runbook describes.
+
+## A refusal is not a failed run
+
+A repository can make a one-task arm unrunnable where the other arms run: more
+than 256 top-level names, or nothing but names that are left out. Such a run is
+recorded as refused, with the reason and the counts, and it has an empty patch
+like a run that produced nothing. A table of results must therefore count
+refusals by arm and compare arms only on the tasks that ran in all of them;
+otherwise a one-task arm is marked down for tasks it was never given. The
+scoring preparation does not do this yet: it treats a refused line as an empty
+patch.
+
+The names that are taken go into the implement stage's prompt as they are,
+spaces and punctuation included, and a repository chooses its own names. They
+are one more piece of untrusted text in that prompt, beside the task text.
 
 ## Found on the way, about an arm that exists
 
