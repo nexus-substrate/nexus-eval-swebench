@@ -106,6 +106,11 @@ export interface AblationRecord {
    */
   readonly homeSupplied: boolean | Unmeasured;
   /**
+   * Whether the run's error output was kept in the log directory. False when a
+   * log directory was named and the file could not be written. Set by the process runner.
+   */
+  readonly logKept: boolean | Unmeasured;
+  /**
    * CLI slots the process runner asked the pipeline to switch off. It is what
    * was set, not evidence that the pipeline honored it or that no paid API was used.
    */
@@ -233,6 +238,7 @@ export function buildAblationOutcome(input: RecordInput): AblationOutcome {
     passedEnv: UNMEASURED,
     homeSupplied: UNMEASURED,
     disabledClis: UNMEASURED,
+    logKept: UNMEASURED,
     // A run whose capture was tampered with does not get to report success.
     pipelineSelfReportedCompleted: tampered ? false : result.completed,
     planStatus: planStatusOf(result, stubbed.includes('vote')),
@@ -278,6 +284,7 @@ export function buildErroredOutcome(
     passedEnv: UNMEASURED,
     homeSupplied: UNMEASURED,
     disabledClis: UNMEASURED,
+    logKept: UNMEASURED,
     pipelineSelfReportedCompleted: UNMEASURED,
     planStatus: UNMEASURED,
     voteIterations: UNMEASURED,

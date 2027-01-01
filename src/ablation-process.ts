@@ -304,6 +304,8 @@ interface ChildResult {
   readonly end: ChildEnd;
   /** What the child wrote to its outcome pipe. Empty when it wrote too much. */
   readonly output: string;
+  /** Whether the error output was kept. Undefined when no log directory was named. */
+  readonly logKept: boolean | undefined;
 }
 
 /** How long the outcome pipe may stay open after the child has exited. */
@@ -352,11 +354,16 @@ function runChild(run: ChildRun): Promise<ChildResult> {
     });
     pipe?.on('error', () => undefined);
 
+    let logKept: boolean | undefined;
     if (run.logDir !== undefined && child.stderr !== null) {
       const file = join(run.logDir, `${run.logName}-${String(pid ?? 0)}.log`);
       const log = createWriteStream(file, { flags: 'wx', mode: 0o600 });
       let written = 0;
-      log.on('error', () => undefined);
+      logKept = true;
+      // A log that cannot be written must not stop the run, but the record says so.
+      log.on('error', () => {
+        logKept = false;
+      });
       child.stderr.on('data', (chunk: Buffer) => {
         if (written >= MAX_LOG_BYTES) return;
         const part = chunk.subarray(0, MAX_LOG_BYTES - written);
@@ -374,7 +381,7 @@ function runChild(run: ChildRun): Promise<ChildResult> {
       run.signal?.removeEventListener('abort', onAbort);
       if (pid !== undefined) untrack(pid);
       const output = overflow ? '' : Buffer.concat(chunks).toString('utf8');
-      resolve({ end: end ?? result, output: unwrap(output, token) });
+      resolve({ end: end ?? result, output: unwrap(output, token), logKept });
     };
     child.on('error', () => finish('failed'));
     // `exit`, not `close`: something the child left behind may hold its error output open.
@@ -514,6 +521,7 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
     passedEnv: UNMEASURED,
     homeSupplied: UNMEASURED,
     disabledClis: UNMEASURED,
+    logKept: UNMEASURED,
     pipelineSelfReportedCompleted: flag(r['pipelineSelfReportedCompleted']),
     planStatus: oneOf(r['planStatus'], PLAN_STATUSES) ?? UNMEASURED,
     voteIterations: count(r['voteIterations']),
@@ -607,6 +615,8 @@ export function createProcessRunner(
         ...extra,
       },
     });
+    const kept = (logKept: boolean | undefined): Partial<AblationRecord> =>
+      logKept === undefined ? {} : { logKept };
     const errored = (stage: 'prepare' | 'timeout' | 'refused'): AblationOutcome =>
       buildErroredOutcome({
         instanceId,
@@ -666,7 +676,7 @@ export function createProcessRunner(
           ...(options !== undefined ? { options } : {}),
           ...(config.stageSettings !== undefined ? { stageSettings: config.stageSettings } : {}),
         };
-        const { end, output } = await runChild({
+        const { end, output, logKept } = await runChild({
           entry: config.childEntry,
           cwd: cloned.directory,
           env: childEnv(dirs, passEnv, disabledClis),
@@ -678,7 +688,7 @@ export function createProcessRunner(
         });
         if (end === 'aborted') throw new HarnessFaultError('the run was cancelled');
         if (end === 'timeout') {
-          outcome = stamp(errored('timeout'), { agentFiles: found });
+          outcome = stamp(errored('timeout'), { agentFiles: found, ...kept(logKept) });
         } else {
           const read =
             end === 'exited' && output !== ''
@@ -687,7 +697,7 @@ export function createProcessRunner(
           // The runner in the child records a failing pipeline itself, so anything else is a harness fault.
           if (read === undefined)
             throw new HarnessFaultError('the child process did not return a usable outcome');
-          outcome = stamp(read, { agentFiles: found });
+          outcome = stamp(read, { agentFiles: found, ...kept(logKept) });
         }
       }
     } catch (error) {

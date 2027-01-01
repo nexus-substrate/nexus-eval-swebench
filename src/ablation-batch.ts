@@ -25,6 +25,7 @@
  * Nothing here calls a model. The function that runs one instance is passed in.
  */
 
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
@@ -57,6 +58,11 @@ export interface BatchInput {
   readonly outDir: string;
   /** Who approved a batch larger than the pilot. Required for one, recorded in the manifest. */
   readonly approvedBy?: string;
+  /**
+   * The fingerprint an earlier call returned for this directory. When given,
+   * the batch refuses to go on unless the outcomes file still has it.
+   */
+  readonly expectOutcomesSha256?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -67,6 +73,12 @@ export interface BatchSummary {
   readonly skipped: number;
   /** True when the batch stopped early because it was cancelled. */
   readonly cancelled: boolean;
+  /**
+   * SHA-256 of the outcomes file as this call left it. Kept somewhere the runs
+   * cannot reach, it shows later whether the file was changed: nothing inside
+   * the output directory can, since what runs there can rewrite all of it.
+   */
+  readonly outcomesSha256: string;
 }
 
 interface Manifest {
@@ -149,6 +161,24 @@ function isOutcome(value: unknown): value is AblationOutcome {
  * crash is removed and its run counts as not done. Any other line that is not
  * an outcome of this batch, or that repeats a run, is a fault.
  */
+/** SHA-256 of a file of the output directory, or of nothing when it is not there yet. */
+async function fingerprint(file: string): Promise<string> {
+  let handle: FileHandle;
+  try {
+    handle = await openPlain(file, constants.O_RDONLY);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return createHash('sha256').digest('hex');
+  }
+  try {
+    return createHash('sha256')
+      .update(await handle.readFile())
+      .digest('hex');
+  } finally {
+    await handle.close();
+  }
+}
+
 async function readOutcomes(file: string, wanted: ReadonlySet<string>): Promise<AblationOutcome[]> {
   let handle: FileHandle;
   try {
@@ -273,6 +303,12 @@ export async function runBatch(input: BatchInput): Promise<BatchSummary> {
     });
     const wanted = new Set(arms.flatMap((arm) => instances.map((i) => key(i.instanceId, arm))));
     const outcomesFile = join(outDir, 'outcomes.jsonl');
+    const expected = input.expectOutcomesSha256;
+    if (expected !== undefined && (await fingerprint(outcomesFile)) !== expected) {
+      throw new Error(
+        'outcomes.jsonl does not have the expected fingerprint; it was changed since it was noted',
+      );
+    }
     const outcomes = await readOutcomes(outcomesFile, wanted);
     const done = new Set(outcomes.map((o) => key(o.record.instanceId, o.record.arm)));
 
@@ -330,7 +366,7 @@ export async function runBatch(input: BatchInput): Promise<BatchSummary> {
       throw error;
     }
     await writeDerived(outDir, arms, outcomes);
-    return { ran, skipped, cancelled };
+    return { ran, skipped, cancelled, outcomesSha256: await fingerprint(outcomesFile) };
   } finally {
     await lock.close();
     await rm(lockFile, { force: true });

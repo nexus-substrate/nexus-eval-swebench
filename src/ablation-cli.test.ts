@@ -57,7 +57,7 @@ function deps(over: Partial<AblationCliDeps> = {}): { deps: AblationCliDeps; see
       },
       runBatch: (input) => {
         seen.batches.push(input);
-        return Promise.resolve({ ran: 4, skipped: 0, cancelled: false });
+        return Promise.resolve({ ran: 4, skipped: 0, cancelled: false, outcomesSha256: 'f'.repeat(64) });
       },
       write: (text) => {
         seen.output += text;
@@ -281,6 +281,34 @@ describe('runAblationCli', () => {
     await expect(runAblationCli([...ARGS, ...extra], d)).rejects.toThrow(message);
   });
 
+  it('prints the fingerprint of the outcomes file after a run', async () => {
+    const { deps: d, seen } = deps();
+    await runAblationCli([...ARGS, '--confirm-model-calls'], d);
+    expect(seen.output).toContain(`outcomes sha256: ${'f'.repeat(64)}\n`);
+  });
+
+  it('hands an expected fingerprint to the batch', async () => {
+    const { deps: d, seen } = deps();
+    await runAblationCli([...ARGS, '--expect-outcomes-sha256', 'a'.repeat(64), '--confirm-model-calls'], d);
+    expect(seen.batches[0]?.expectOutcomesSha256).toBe('a'.repeat(64));
+  });
+
+  it('expects no fingerprint unless one is given', async () => {
+    const { deps: d, seen } = deps();
+    await runAblationCli([...ARGS, '--confirm-model-calls'], d);
+    expect(seen.batches[0]).not.toHaveProperty('expectOutcomesSha256');
+  });
+
+  it.each(['abc', 'A'.repeat(64), 'g'.repeat(64), 'a'.repeat(65)])(
+    'refuses the fingerprint %j',
+    async (value) => {
+      const { deps: d } = deps();
+      await expect(runAblationCli([...ARGS, '--expect-outcomes-sha256', value], d)).rejects.toThrow(
+        /64 lowercase hex digits/,
+      );
+    },
+  );
+
   it('passes the approval on', async () => {
     const { deps: d, seen } = deps();
     await runAblationCli([...ARGS, '--approved-by', 'William, 1 Jan', '--confirm-model-calls'], d);
@@ -438,7 +466,10 @@ describe('runAblationCli', () => {
   });
 
   it('reports a cancelled batch with its own exit code', async () => {
-    const { deps: d } = deps({ runBatch: () => Promise.resolve({ ran: 1, skipped: 0, cancelled: true }) });
+    const { deps: d } = deps({
+      runBatch: () =>
+        Promise.resolve({ ran: 1, skipped: 0, cancelled: true, outcomesSha256: 'f'.repeat(64) }),
+    });
     expect(await runAblationCli([...ARGS, '--confirm-model-calls'], d)).toBe(130);
   });
 
