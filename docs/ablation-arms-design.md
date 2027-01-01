@@ -44,8 +44,9 @@ then for each task `implement(task)` and `qaReview(task, implementation)`.
   `implement` returned. It is not shown the task's description.
 - Decompose always gives a task the `coder` role, and nothing routes on the
   role.
-- One task is not a fault: it is what the real decompose falls back to when it
-  cannot parse a model's answer. There is no length limit on a description.
+- One task is not a fault in the pipeline's loop: it is what the real decompose
+  falls back to when it cannot parse a model's answer. That fallback task names
+  no write paths, so the implement stage refuses it. There is no length limit on a description.
 - A stubbed plan is reported by the record as stubbed. No stage refuses an empty
   research context or a stubbed vote.
 
@@ -67,8 +68,13 @@ measures:
 | Use the real decompose and keep only the first task's paths       | Same objection, and it throws work away                                                      |
 
 The first is the proposal, because it adds no model and changes nothing
-upstream. Whether the implement stage's check accepts a directory as a path,
-and so whether this rule works at all, has not been read from the source. The scope each arm was given goes into the record, so a reader can see
+upstream. The implement stage's check on a path looks only at its
+spelling: a relative path with no empty, `.` or `..` part and none of a few
+characters (backslash, colon, dollar sign, a leading tilde, control characters).
+It does not ask whether the path is a file or a directory, so the name of a
+top-level directory passes and the rule can be built. A top-level entry whose
+name holds one of those characters would make the stage refuse the task; the
+stub has to leave such an entry out and the record has to say it did. The scope each arm was given goes into the record, so a reader can see
 that the floor arm had the wider one. This is the owner's decision.
 
 ## The arms, given an answer to that
