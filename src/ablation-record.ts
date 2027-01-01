@@ -87,7 +87,10 @@ export interface AblationRecord {
   readonly passedEnv: readonly string[] | Unmeasured;
   /** Whether the caller named the home directory the run used. Set by the process runner. */
   readonly homeSupplied: boolean | Unmeasured;
-  /** CLI slots switched off for the run. Set by the process runner. */
+  /**
+   * CLI slots the process runner asked the pipeline to switch off. It is what
+   * was set, not evidence that the pipeline honored it or that no paid API was used.
+   */
   readonly disabledClis: readonly string[] | Unmeasured;
   /**
    * What the pipeline said about its own run. Not the SWE-bench verdict. In an

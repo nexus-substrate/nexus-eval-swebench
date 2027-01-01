@@ -238,6 +238,18 @@ describe('childEnv', () => {
     'CODEX_HOME',
     'NEXUS_ALLOW_SIMULATE',
     'NEXUS_DATA_DIR',
+    'OPENROUTER_API_KEY',
+    'ANTHROPIC_API_KEY',
+    'OPENAI_API_KEY',
+    'GOOGLE_AI_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'OPENAI_BASE_URL',
+    'ANTHROPIC_BASE_URL',
+    'OPENAI_API_BASE',
+    'OPENROUTER_SITE',
+    'AWS_ACCESS_KEY_ID',
+    'CLAUDE_CODE_USE_BEDROCK',
+    'GOOGLE_APPLICATION_CREDENTIALS',
   ])('refuses to pass %s', (name) => {
     expect(() => childEnv(DIRS, [name])).toThrow(/may not be passed/);
   });
@@ -258,6 +270,14 @@ describe('switching CLI slots off', () => {
 
   it.each(['Gemini', 'agy', 'antigravity', 'open code', ''])('refuses the unknown slot %j', (name) => {
     expect(() => checkedDisabledClis([name])).toThrow(/unknown CLI slot/);
+  });
+
+  it('refuses a name with a space around it', () => {
+    expect(() => checkedDisabledClis([' gemini'])).toThrow(/unknown CLI slot/);
+  });
+
+  it('allows all slots but one to be switched off', () => {
+    expect(checkedDisabledClis(['gemini', 'codex', 'opencode'])).toEqual(['gemini', 'codex', 'opencode']);
   });
 
   it('refuses to switch every slot off', () => {
@@ -282,6 +302,16 @@ describe('findAgentFiles', () => {
         settings: ['.claude', '.mcp.json', 'opencode.json', '.env'],
         instructions: ['AGENTS.md'],
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['nexus-agents.yaml', 'nexus-agents.yml', '.nexus-agents'])('counts %s as settings', (name) => {
+    const dir = mkdtempSync(join(tmpdir(), 'ablation-agent-files-'));
+    try {
+      writeFileSync(join(dir, name), 'x');
+      expect(findAgentFiles(dir).settings).toEqual([name]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -656,11 +686,13 @@ describe('createProcessRunner', () => {
     const run = runner({
       clone: () => Promise.reject(new Error('clone failed')),
       childEntry: join(root, 'missing.mjs'),
+      disabledClis: ['opencode'],
     });
     const out = await run({ instance: INSTANCE, arm: 'minus-research' });
     expect(out.record.errorStage).toBe('prepare');
     expect(out.record.stubbed).toEqual(['research']);
     expect(out.record.isolation).toBe('container');
+    expect(out.record.disabledClis).toEqual(['opencode']);
     expect(readdirSync(workRoot)).toEqual([]);
   });
 
