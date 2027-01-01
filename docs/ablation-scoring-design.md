@@ -8,7 +8,12 @@ the caller's own task file, and writes the predictions to score, a short
 checked record per run, and the state of every run. It has been run on made-up
 files only, never on a batch's results. The records it writes hold a few
 checked fields, not the whole record of a run; a join to the full records is
-not built. What this page says about this repository was checked against its code.
+not built. Step 7 exists as `nexus-eval-ablation-score-read`
+(`src/ablation-score-read.ts`, with the rules in `src/ablation-report.ts`): it
+reads one scoring run's summary and each submitted task's report and log, and
+writes a verdict per patch. It too has been run on made-up files only, never on
+files the evaluation wrote. Steps 3 to 6, which run the evaluation, are not
+built. What this page says about this repository was checked against its code.
 What it says about the evaluation tool was read in the tool's source at one
 fixed commit on 2027-01-01, by an agent that ran none of it; every such
 statement is what the code says, not what was seen to happen. What it says
