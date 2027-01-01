@@ -36,11 +36,19 @@ export const MAX_PATCH_BYTES = 1024 * 1024;
  * - `changes`: the captured diff is the prediction.
  * - `no_changes`, `tampered`: what the capture reported; the prediction is empty.
  * - `oversize`: the diff was larger than `MAX_PATCH_BYTES`; the prediction is empty.
+ * - `base_mismatch`: the diff is against a commit other than the instance's base
+ *   commit, so it is not a patch for this instance; the prediction is empty.
  * - `none`: the run returned no capture (for example the plan was never approved).
  * - `error`: the pipeline threw and returned nothing.
  */
 export type PatchStatus =
-  "changes" | "no_changes" | "tampered" | "oversize" | "none" | "error";
+  | "changes"
+  | "no_changes"
+  | "tampered"
+  | "oversize"
+  | "base_mismatch"
+  | "none"
+  | "error";
 
 /**
  * - `approved`: a real panel approved the plan in this run.
@@ -115,7 +123,7 @@ export function armModelName(arm: ArmId): string {
 const INSTANCE_ID = /^[A-Za-z0-9_.-]+$/;
 
 /** The id becomes a file name in the evaluation's logs, so it is checked here. */
-function assertInstanceId(instanceId: string): void {
+export function assertInstanceId(instanceId: string): void {
   if (!INSTANCE_ID.test(instanceId) || instanceId.startsWith(".")) {
     throw new Error(
       'instance id must be letters, digits, "_", "." or "-", and must not start with "."',
