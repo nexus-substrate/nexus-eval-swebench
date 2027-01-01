@@ -6,7 +6,7 @@ project, and no patch has been scored. The tool's behaviour described here was
 read from its source at one commit and not tried. Several steps have no command
 of ours yet and are marked **not built**; until they are, this cannot be
 followed end to end. Read `docs/ablation-scoring-design.md` first: it gives the
-reasons, and this file only orders the steps 3 to 6 of its plan.
+reasons, and this file only orders steps 3 to 7 of its plan.
 
 It takes over where `docs/ablation-vm-runbook.md` ends, after "Getting the
 results ready for scoring" has written `~/ablation/pilot-scoring/` on the laptop.
@@ -63,9 +63,13 @@ by a command this repository does not have yet. It must:
 
 - hold exactly the picked tasks, each row compared with the pick on every field
   but the image name;
-- refuse a row that asks for any Linux capability (the tool passes a row's
-  `cap_add` to the container);
-- refuse a row that names no image, since the tool would build one;
+- refuse a row with no `install_config`: the tool then takes the row's settings
+  from tables of its own, some of which add a capability, and a check of the
+  row alone would not see them;
+- refuse a row that asks for any Linux capability (the tool passes
+  `install_config.docker_specs.run_args.cap_add` to the container);
+- refuse a row that names no image, since the tool would then pull an image it
+  names itself from the namespace, or build one if the namespace is empty;
 - refuse a row for which the tool would fetch a requirements or environment
   file itself, since that fetch happens on the host and, with the network
   closed, ends the whole call.
@@ -123,7 +127,6 @@ python -m swebench.harness.run_evaluation \
   --predictions_path gold \
   --instance_ids <id> <id> <id> \
   --run_id gold-<date>-1 \
-  --namespace <the registry namespace of the rows' images> \
   --cache_level instance \
   --max_workers 1 \
   --timeout 1800
@@ -134,12 +137,17 @@ Why each setting, as read in the source:
 - `--instance_ids` always. `gold` without ids scores every row of the file.
 - `--run_id` never used before. A task with a report under the same run id is
   skipped, not run again.
-- `--namespace` always given a value: with an empty one the tool builds images.
+- `--namespace` is left alone. Its value is not used for a row that names its
+  image; never pass an empty one, since the tool then builds images.
 - `--cache_level instance`: the default level may delete an image after use.
 - `--timeout` is whole seconds, 1800 by default, and is the only limit the tool
   sets on a test.
 - The summary is written to the working directory whatever `--report_dir`
   says, so the working directory is the run's directory.
+
+**Not built:** a command that reads this run. Its summary is
+`gold.<run id>.json` in the working directory; read its `resolved_ids` by hand,
+as text, after bringing it out as in S8.
 
 A task whose reference fix is not resolved here cannot score any patch. Report
 it as unusable, with the count, and leave it out of every arm. So is a task
@@ -159,11 +167,12 @@ python -m swebench.harness.run_evaluation \
   --predictions_path /srv/scoring/predictions-<arm>.jsonl \
   --instance_ids <the ids in that file that passed S6> \
   --run_id <arm>-<date>-1 \
-  --namespace <as above> --cache_level instance --max_workers 1 --timeout 1800
+  --cache_level instance --max_workers 1 --timeout 1800
 ```
 
-An id that is in `--instance_ids` and not in the rows file, or not in the
-predictions, ends the call with an error. An arm whose predictions file is
+An id in `--instance_ids` that is not in the rows file ends the call, and so
+does a prediction whose id is not in the rows file. An id with no prediction is
+only warned about and is not run: check the ids against the file yourself. An arm whose predictions file is
 empty has nothing to score: skip it.
 
 After each arm: bring its run out (S8), then `virsh destroy` the machine and
@@ -193,8 +202,9 @@ find "$dest" \( ! -type f ! -type d \) -o -name '.*' -o -links +1 -type f   # mu
 ```
 
 A file of 50 MB or more is left behind by this, and the whole copy stops at
-500 MB; a test log can be larger than either, and its task then reads as an
-error. Then, per arm, with `--run-dir "$dest"`:
+500 MB. The reader needs the run's summary, each task's `report.json` and, for
+a task with no report, its `run_instance.log`: a task that lost one of those
+reads as an error, and a run that lost its summary cannot be read at all. Then, per arm, with `--run-dir "$dest"`:
 
 ```sh
 node ~/nexus-eval-swebench/dist/ablation-score-read-main.js \
@@ -206,6 +216,10 @@ node ~/nexus-eval-swebench/dist/ablation-score-read-main.js \
 Give `--timeout` the same number the run was given. This command has been run
 on made-up files only. It writes a verdict for each submitted patch and nothing
 for a run that was never submitted.
+
+A task that was dropped at S6 but is marked `to_score` in `runs.jsonl` was not
+given to the tool, so it has no files: the reader gives it `error` with a
+fault and exits 3. Nothing writes `unusable_task` yet; note those tasks by hand.
 
 When the last arm is out, revert the scoring machine to `clean` once more.
 

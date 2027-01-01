@@ -163,7 +163,7 @@ first run or a resumed one.
    kept in a file of our own, compared with the pick, and given to the tool as
    a local file, so nothing is loaded from the dataset when it runs. A row that
    asks for any Linux capability is refused before anything runs, and so is a
-   row that names no image, since the tool would build one. Refusing these does
+   row that names no image, since the tool would pull one it names itself, or build one with an empty namespace. Refusing these does
    not make a row safe: its commands run as root in the container, so a row is
    trusted as much as its image. The rows are compared with the pick on every
    field but the image name. Each image is
