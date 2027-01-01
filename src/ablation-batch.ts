@@ -163,7 +163,12 @@ async function writeOrCheckManifest(file: string, manifest: Manifest): Promise<v
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   }
-  const existing = JSON.parse(await readFile(file, 'utf8')) as Partial<Manifest>;
+  let existing: Partial<Manifest>;
+  try {
+    existing = JSON.parse(await readFile(file, 'utf8')) as Partial<Manifest>;
+  } catch (error) {
+    throw new Error('manifest.json in the output directory cannot be read', { cause: error });
+  }
   const same = (a: readonly string[] | undefined, b: readonly string[]): boolean =>
     a !== undefined && JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
   // The same instances and arms in any order are the same batch.
@@ -247,7 +252,12 @@ export async function runBatch(input: BatchInput): Promise<BatchSummary> {
             cancelled = true;
             break run;
           }
-          if (outcome.record.instanceId !== instance.instanceId || outcome.record.arm !== arm) {
+          // Checked before it is written: a line that restart would refuse must never reach the file.
+          if (
+            !isOutcome(outcome) ||
+            outcome.record.instanceId !== instance.instanceId ||
+            outcome.record.arm !== arm
+          ) {
             throw new Error('a run returned an outcome for another instance or arm');
           }
           // One whole line per run: a crash leaves either the line or nothing that resume keeps.
@@ -256,9 +266,12 @@ export async function runBatch(input: BatchInput): Promise<BatchSummary> {
           ran += 1;
         }
       }
-    } finally {
-      await writeDerived(outDir, arms, outcomes);
+    } catch (error) {
+      // The fault that stopped the batch is the one to report, whatever writing the files does.
+      await writeDerived(outDir, arms, outcomes).catch(() => undefined);
+      throw error;
     }
+    await writeDerived(outDir, arms, outcomes);
     return { ran, skipped, cancelled };
   } finally {
     await lock.close();

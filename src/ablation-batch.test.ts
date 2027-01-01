@@ -222,6 +222,62 @@ describe('runBatch', () => {
     expect(lines(join(outDir, 'predictions-full.jsonl'))).toEqual([]);
   });
 
+  it('refuses an outcome whose prediction names another instance, before it reaches the file', async () => {
+    const good = fakeRun().getMockImplementation() as RunOne;
+    const runOne = vi.fn<RunOne>(async (input) => {
+      const outcome = await good(input);
+      return { ...outcome, prediction: { ...outcome.prediction, instance_id: 'someone-else' } };
+    });
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne, outDir })).rejects.toThrow(
+      /another instance/,
+    );
+    expect(existsSync(join(outDir, 'outcomes.jsonl'))).toBe(false);
+    await expect(
+      runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir }),
+    ).resolves.toMatchObject({
+      ran: 1,
+    });
+  });
+
+  it('refuses an outcome for another arm', async () => {
+    const runOne = vi.fn<RunOne>(({ instance: i }) =>
+      Promise.resolve(
+        buildErroredOutcome({
+          instanceId: i.instanceId,
+          arm: { id: 'minus-vote', stubbed: [] },
+          durationMs: 1,
+        }),
+      ),
+    );
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne, outDir })).rejects.toThrow(
+      /another instance or arm/,
+    );
+  });
+
+  it('refuses the same instances on different arms as a different batch', async () => {
+    await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+    await expect(runBatch({ instances: [A], arms: ['minus-qa'], runOne: fakeRun(), outDir })).rejects.toThrow(
+      /different batch/,
+    );
+  });
+
+  it('names the manifest when it cannot be read', async () => {
+    await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+    writeFileSync(join(outDir, 'manifest.json'), '');
+    await expect(runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir })).rejects.toThrow(
+      /manifest\.json in the output directory cannot be read/,
+    );
+  });
+
+  it('checks instance ids itself, before making anything', async () => {
+    const runOne = vi.fn<RunOne>();
+    await expect(runBatch({ instances: [instance('../x')], arms: ['full'], runOne, outDir })).rejects.toThrow(
+      /instance id/,
+    );
+    expect(runOne).not.toHaveBeenCalled();
+    expect(existsSync(outDir)).toBe(false);
+  });
+
   it('stops between runs when cancelled and says so', async () => {
     const controller = new AbortController();
     const runOne = fakeRun();
