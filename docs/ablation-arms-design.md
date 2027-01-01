@@ -44,16 +44,18 @@ then for each task `implement(task)` and `qaReview(task, implementation)`.
   `implement` returned. It is not shown the task's description.
 - Decompose always gives a task the `coder` role, and nothing routes on the
   role.
-- One task is not a fault in the pipeline's loop: it is what the real decompose
-  falls back to when it cannot parse a model's answer. That fallback task names
-  no write paths, so the implement stage refuses it. There is no length limit on a description.
+- One task is not a fault in the pipeline's loop, and there is no length limit
+  on a description. When the real decompose cannot parse a model's answer it
+  falls back to one task whose write paths are unmeasured, and the decompose
+  stage itself then throws. So a one-task result comes only from a parsed
+  answer.
 - A stubbed plan is reported by the record as stubbed. No stage refuses an empty
   research context or a stubbed vote.
 
 ## The unsolved problem: what a one-task arm may write
 
-`implement` refuses a task that does not name the paths it may write, and makes
-no call at all for a task that names none. The whole checkout is not accepted as
+`implement` refuses a task whose write paths are missing, unmeasured or an empty
+list, and makes no call at all for a task that declares it writes nothing. The whole checkout is not accepted as
 a path. In the real pipeline a model picks those paths during decompose.
 
 So none of the three arms can be built from a fixed stub. Each needs an answer
@@ -151,7 +153,9 @@ the runbook sets it up; the record does not yet prove it.
 
 - Each new stub returns the fixed value for any input and calls nothing.
 - The one task carries write paths that the implement stage's own check
-  accepts, for a checkout with one entry, many entries, and none.
+  accepts, for a checkout with one entry and with many. A checkout with no
+  entry the check accepts gives no path to name: the arm records that it could
+  not run, and does not run.
 - `single-shot` and `worker-verifier` differ in exactly one stage.
 - Every arm's list of stubs matches the stages that are in fact replaced, for
   all seven arms, checked by comparing each stage with the real set.
