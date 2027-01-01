@@ -12,7 +12,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { CloneInstance } from './ablation-checkout.js';
+import { type CloneInstance, WorkRootError } from './ablation-checkout.js';
 import { MAX_PATCH_BYTES, UNMEASURED, buildErroredOutcome } from './ablation-record.js';
 import {
   CLI_SLOTS,
@@ -210,6 +210,40 @@ describe('childEnv', () => {
       NEXUS_TMPDIR: '/run/tmp',
       NEXUS_DISABLED_CLIS: '',
     });
+  });
+
+  it.each(['http://user:secret@proxy.example:8080', 'http://user@proxy.example', 'user:secret@proxy'])(
+    'refuses a proxy address that carries a login: %s',
+    (address) => {
+      const saved = process.env['HTTPS_PROXY'];
+      process.env['HTTPS_PROXY'] = address;
+      try {
+        expect(() => childEnv(DIRS, ['HTTPS_PROXY'])).toThrow(/user name or password/);
+      } finally {
+        if (saved === undefined) delete process.env['HTTPS_PROXY'];
+        else process.env['HTTPS_PROXY'] = saved;
+      }
+    },
+  );
+
+  it.each(['ALL_PROXY', 'http_proxy', 'ftp_proxy'])('checks %s for a login too', (name) => {
+    process.env[name] = 'http://user@proxy.example';
+    try {
+      expect(() => childEnv(DIRS, [name])).toThrow(/user name or password/);
+    } finally {
+      delete process.env[name];
+    }
+  });
+
+  it('passes a proxy address without a login', () => {
+    const saved = process.env['HTTPS_PROXY'];
+    process.env['HTTPS_PROXY'] = 'http://proxy.example:8080';
+    try {
+      expect(childEnv(DIRS, ['HTTPS_PROXY'])['HTTPS_PROXY']).toBe('http://proxy.example:8080');
+    } finally {
+      if (saved === undefined) delete process.env['HTTPS_PROXY'];
+      else process.env['HTTPS_PROXY'] = saved;
+    }
   });
 
   it('keeps only absolute entries of PATH', () => {
@@ -675,11 +709,50 @@ describe('createProcessRunner', () => {
       const saved = process.env['HOME'];
       process.env['HOME'] = home;
       try {
-        await expect(runner({ home })({ instance: INSTANCE, arm: 'full' })).rejects.toThrow(/operator's own/);
+        await expect(
+          runner({ home, isolation: 'dedicated-user' })({ instance: INSTANCE, arm: 'full' }),
+        ).rejects.toThrow(/operator's own/);
+        // In a container the home is the one made for the run.
+        const out = await runner({ home, isolation: 'container' })({ instance: INSTANCE, arm: 'full' });
+        expect(out.record.homeSupplied).toBe(true);
+        mkdirSync(join(home, '.ssh'));
+        await expect(
+          runner({ home, isolation: 'container' })({ instance: INSTANCE, arm: 'full' }),
+        ).rejects.toThrow(/push access: \.ssh/);
       } finally {
         process.env['HOME'] = saved;
       }
     });
+
+    it('is refused when it does not exist, whatever the isolation', async () => {
+      const home = join(root, 'no-such-home');
+      for (const isolation of ['container', 'login-exposure-accepted'] as const) {
+        await expect(runner({ home, isolation })({ instance: INSTANCE, arm: 'full' })).rejects.toThrow(
+          /ENOENT/,
+        );
+      }
+    });
+  });
+
+  it('reports an unusable work root as a fault of the harness, not as a result', async () => {
+    const run = runner({
+      clone: () => Promise.reject(new WorkRootError('work root must not be inside a git repository')),
+    });
+    await expect(run({ instance: INSTANCE, arm: 'full' })).rejects.toBeInstanceOf(HarnessFaultError);
+    expect(readdirSync(workRoot)).toEqual([]);
+  });
+
+  it('hands the cancel signal to the clone, and a cancelled clone is not a result', async () => {
+    const stop = new AbortController();
+    const clone = vi.fn<CloneInstance>(() => {
+      stop.abort();
+      return Promise.reject(new Error('git clone was cancelled'));
+    });
+    await expect(runner({ clone })({ instance: INSTANCE, arm: 'full', signal: stop.signal })).rejects.toThrow(
+      /the run was cancelled/,
+    );
+    expect(clone.mock.calls[0]?.[2]).toBe(stop.signal);
+    expect(readdirSync(workRoot)).toEqual([]);
   });
 
   it('records a failed clone as a failed prepare and starts no child', async () => {

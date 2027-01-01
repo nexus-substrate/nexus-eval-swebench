@@ -85,7 +85,11 @@ export interface AblationRecord {
   readonly agentFiles: readonly string[] | Unmeasured;
   /** Names, never values, of the environment variables the run could read. Set by the process runner. */
   readonly passedEnv: readonly string[] | Unmeasured;
-  /** Whether the caller named the home directory the run used. Set by the process runner. */
+  /**
+   * Whether the caller named the home directory the run used. Set by the process
+   * runner. When true, the run's agents could read that directory, with whatever
+   * CLI logins it holds.
+   */
   readonly homeSupplied: boolean | Unmeasured;
   /**
    * CLI slots the process runner asked the pipeline to switch off. It is what
@@ -142,12 +146,14 @@ export function armModelName(arm: ArmId): string {
   return `nexus-agents+${arm}`;
 }
 
-const INSTANCE_ID = /^[A-Za-z0-9_.-]+$/;
+const INSTANCE_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 
 /** The id becomes a file name in the evaluation's logs, so it is checked here. */
 export function assertInstanceId(instanceId: string): void {
   if (!INSTANCE_ID.test(instanceId) || instanceId.startsWith('.')) {
-    throw new Error('instance id must be letters, digits, "_", "." or "-", and must not start with "."');
+    throw new Error(
+      'instance id must be at most 128 letters, digits, "_", "." or "-", and must not start with "."',
+    );
   }
 }
 

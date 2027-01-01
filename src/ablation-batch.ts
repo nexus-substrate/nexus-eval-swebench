@@ -75,7 +75,8 @@ interface Manifest {
 }
 
 /** Checks the request and returns the approval as it will be recorded. */
-function assertBatch(input: BatchInput): string | null {
+/** Checks a batch before anything runs. Returns who approved it, or null. */
+export function assertBatch(input: Omit<BatchInput, 'runOne' | 'outDir'>): string | null {
   const { instances, arms } = input;
   if (instances.length === 0 || arms.length === 0) throw new Error('a batch needs instances and arms');
   if (new Set(arms).size !== arms.length || arms.some((arm) => !ARM_IDS.includes(arm))) {

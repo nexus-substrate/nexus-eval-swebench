@@ -15,7 +15,13 @@ import { join } from 'node:path';
 import type { AgentExecutorConfig, DevPipelineStages } from 'nexus-agents';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createCheckout, gitEnv } from './ablation-checkout.js';
+import {
+  WorkRootError,
+  assertOutsideRepository,
+  createCheckout,
+  createClone,
+  gitEnv,
+} from './ablation-checkout.js';
 
 const STAGES = { marker: 'stages' } as unknown as DevPipelineStages;
 
@@ -154,6 +160,23 @@ describe('createCheckout', () => {
     expect(existsSync(workRoot)).toBe(false);
   });
 
+  it('judges a work root that does not exist by the directory above it', async () => {
+    await expect(assertOutsideRepository(join(origin, 'not', 'made', 'yet'))).rejects.toBeInstanceOf(
+      WorkRootError,
+    );
+    await expect(assertOutsideRepository(join(workRoot, 'not', 'made', 'yet'))).resolves.toBeUndefined();
+  });
+
+  it('stops and removes a clone that is cancelled', async () => {
+    const clone = createClone({ workRoot, cloneSource: () => origin, allowLocalSource: true });
+    const stop = new AbortController();
+    stop.abort();
+    await expect(
+      clone({ instanceId: 'a__b-1', repo: 'a/b', baseCommit: first }, undefined, stop.signal),
+    ).rejects.toThrow(/was cancelled/);
+    expect(readdirSync(workRoot)).toEqual([]);
+  });
+
   it('refuses a local source unless it is allowed by name', async () => {
     const buildStages = vi.fn((): DevPipelineStages => STAGES);
     const prepare = createCheckout({ workRoot, cloneSource: () => origin, buildStages });
@@ -175,7 +198,8 @@ describe('createCheckout', () => {
     await expect(prepare({ instanceId: 'a__b-1', repo: 'a/b', baseCommit: first })).rejects.toThrow(
       /inside a git repository/,
     );
-    expect(readdirSync(inside)).toEqual([]);
+    // Refused before the directory is made.
+    expect(existsSync(inside)).toBe(false);
   });
 
   it('stops git and its children when a command runs past the limit', async () => {
