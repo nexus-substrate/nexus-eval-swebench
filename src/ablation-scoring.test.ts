@@ -20,7 +20,7 @@ const bytes = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 function line(instanceId: string, arm: ArmId, patch: string, record: Record<string, unknown> = {}): string {
   return `${JSON.stringify({
     prediction: { instance_id: instanceId, model_name_or_path: armModelName(arm), model_patch: patch },
-    record: { instanceId, arm, ...record },
+    record: { instanceId, arm, ...(patch === '' ? {} : { patchStatus: 'changes' }), ...record },
   })}\n`;
 }
 
@@ -198,9 +198,44 @@ describe('rebuildFromOutcomes', () => {
   });
 
   it('lists a bounded number of faults and counts them all', () => {
-    const out = rebuild('\n'.repeat(MAX_FAULTS_LISTED + 50));
+    const out = rebuild('\n'.repeat(MAX_FAULTS_LISTED + 4));
     expect(out.faults).toHaveLength(MAX_FAULTS_LISTED);
-    expect(out.faultCount).toBe(MAX_FAULTS_LISTED + 50);
+    expect(out.faultCount).toBe(MAX_FAULTS_LISTED + 4);
+  });
+
+  it('refuses a file with more lines than the batch could have written, at little cost', () => {
+    expect(() => rebuild('\n'.repeat(MAX_FAULTS_LISTED + 5))).toThrow(/more lines/);
+    const flood = Buffer.alloc(64 * 1024 * 1024, 0x0a);
+    const started = Date.now();
+    expect(() => rebuildFromOutcomes(flood, batch)).toThrow(/more lines/);
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
+  it('does not score a patch whose record does not say the run produced one', () => {
+    for (const status of ['tampered', 'no_changes', 'oversize', 'error', undefined, 7]) {
+      const out = rebuild(line('a__a-1', 'full', 'p', { patchStatus: status }));
+      const run = state(out, 'a__a-1', 'full');
+      expect(run?.state, String(status)).toBe('unscored');
+      expect(run?.reason, String(status)).toMatch(/does not say/);
+      expect(out.predictions.get('full'), String(status)).toBe('');
+    }
+  });
+
+  it('keeps the size a record gives for a patch that was over the limit', () => {
+    const out = rebuild(
+      line('a__a-1', 'full', '', { patchStatus: 'oversize', patchBytes: MAX_PATCH_BYTES + 1 }),
+    );
+    expect(recordsOf(out)[0]?.['patchBytes']).toBe(MAX_PATCH_BYTES + 1);
+    expect(recordsOf(out)[0]?.['patchStatus']).toBe('oversize');
+  });
+
+  it('refuses a size limit or an expected fingerprint of the wrong kind', () => {
+    for (const bad of [Number.NaN, -1, 1.5, '10']) {
+      expect(() => rebuild('', { ...batch, maxBytes: bad as number }), String(bad)).toThrow(/whole number/);
+    }
+    expect(() => rebuild('', { ...batch, expectSha256: [sha('')] as unknown as string })).toThrow(
+      /64 lower-case hex/,
+    );
   });
 
   it('refuses a file over the size limit before reading it', () => {
@@ -312,7 +347,7 @@ describe('rebuildFromOutcomes', () => {
       {
         instanceId: 'b__b-2',
         arm: 'full',
-        preScore: 'to_score',
+        preScore: 'unscored',
         patchStatus: 'unmeasured',
         patchBytes: 'unmeasured',
         errorStage: 'unmeasured',

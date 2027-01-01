@@ -57,7 +57,10 @@ export type ScoreVerdict = (typeof SCORE_VERDICTS)[number];
 export const MAX_OUTCOMES_BYTES = 256 * 1024 * 1024;
 /** A patch at the size limit, every byte escaped as six, and room for a record. */
 export const MAX_LINE_CHARS = MAX_PATCH_BYTES * 6 + 64 * 1024;
-/** Faults listed one by one. The count of all of them is always given. */
+/**
+ * Faults listed one by one. A file with more lines than the batch has runs plus
+ * this many is refused whole, so the count of faults stays near it.
+ */
 export const MAX_FAULTS_LISTED = 100;
 
 export interface RebuildInput {
@@ -121,7 +124,17 @@ function assertLayout(input: RebuildInput): void {
   if (new Set(input.instances).size !== input.instances.length)
     throw new Error('an instance is listed twice');
   if (new Set(input.arms).size !== input.arms.length) throw new Error('an arm is listed twice');
-  if (input.expectSha256 !== undefined && !/^[0-9a-f]{64}$/.test(input.expectSha256)) {
+  const { maxBytes, expectSha256 } = input as { maxBytes?: unknown; expectSha256?: unknown };
+  if (
+    maxBytes !== undefined &&
+    !(typeof maxBytes === 'number' && Number.isSafeInteger(maxBytes) && maxBytes >= 0)
+  ) {
+    throw new Error('the size limit must be a whole number of bytes');
+  }
+  if (
+    expectSha256 !== undefined &&
+    !(typeof expectSha256 === 'string' && /^[0-9a-f]{64}$/.test(expectSha256))
+  ) {
     throw new Error('the expected fingerprint must be 64 lower-case hex digits');
   }
 }
@@ -176,7 +189,8 @@ function shortRecord(record: Record<string, unknown>, instanceId: string, arm: A
     arm,
     preScore: state,
     patchStatus: oneOf(record['patchStatus'], PATCH_STATUSES),
-    patchBytes: within(record['patchBytes'], MAX_PATCH_BYTES),
+    // A record of an oversize patch gives the size that was over the limit.
+    patchBytes: within(record['patchBytes'], Number.MAX_SAFE_INTEGER),
     errorStage: oneOf(record['errorStage'], ERROR_STAGES),
     planStatus: oneOf(record['planStatus'], PLAN_STATUSES),
     durationMs: within(record['durationMs'], MAX_DURATION_MS),
@@ -193,6 +207,8 @@ interface Found {
 /** Parses a line only when it is spelled exactly as this harness writes one. */
 function parseLine(row: string): { parsed: unknown } | string {
   if (row.length > MAX_LINE_CHARS) return 'the line is over the length limit';
+  // Every line the harness writes is an object. Anything else is not worth the cost of parsing.
+  if (!row.startsWith('{')) return 'the line is not an object';
   try {
     const parsed: unknown = JSON.parse(row);
     // The batch writes each line with JSON.stringify. A line with a repeated key, other
@@ -212,8 +228,9 @@ function parseLine(row: string): { parsed: unknown } | string {
  * fault: the caller decides whether any fault stops the scoring. A run with
  * no line is `not_run`. Nothing is dropped without one of the three.
  *
- * Throws, reading nothing, when the bytes are over the size limit, are not
- * UTF-8, or do not have the expected fingerprint.
+ * Throws, reading nothing, when the bytes are over the size limit, do not have
+ * the expected fingerprint, hold more lines than the batch has runs plus
+ * {@link MAX_FAULTS_LISTED}, or are not UTF-8.
  */
 export function rebuildFromOutcomes(bytes: Uint8Array, input: RebuildInput): Rebuilt {
   assertLayout(input);
@@ -224,13 +241,22 @@ export function rebuildFromOutcomes(bytes: Uint8Array, input: RebuildInput): Reb
   if (input.expectSha256 !== undefined && outcomesSha256 !== input.expectSha256) {
     throw new Error(`the outcomes file has fingerprint ${outcomesSha256}, not the expected one`);
   }
+  const wanted = new Set(input.arms.flatMap((arm) => input.instances.map((id) => key(id, arm))));
+  // A batch writes one line per run. Counted on the bytes, before any line is made into text,
+  // so a file of nothing but line ends costs a scan and no more.
+  const maxLines = wanted.size + MAX_FAULTS_LISTED;
+  let lines = 0;
+  for (let at = bytes.indexOf(0x0a); at !== -1; at = bytes.indexOf(0x0a, at + 1)) {
+    lines += 1;
+    if (lines > maxLines)
+      throw new Error('the outcomes file has more lines than the batch could have written');
+  }
   let text: string;
   try {
     text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     throw new Error('the outcomes file is not UTF-8 text');
   }
-  const wanted = new Set(input.arms.flatMap((arm) => input.instances.map((id) => key(id, arm))));
   const found = new Map<string, Found>();
   const faults: LineFault[] = [];
   let faultCount = 0;
@@ -260,6 +286,13 @@ export function rebuildFromOutcomes(bytes: Uint8Array, input: RebuildInput): Reb
       found.set(id, { state: 'unscored', reason: patch, record });
     } else if (patch.patch === '') {
       found.set(id, { state: 'empty_patch', record });
+    } else if (record['patchStatus'] !== 'changes') {
+      // The harness gives a patch only to a run it recorded as having changes.
+      found.set(id, {
+        state: 'unscored',
+        reason: 'the record does not say the run produced a patch',
+        record,
+      });
     } else {
       const prediction = jsonLine({
         instance_id: run.instanceId,
