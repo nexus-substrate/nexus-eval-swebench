@@ -128,6 +128,12 @@ describe('pinImages', () => {
     expect(() => pinImages(row('../x', 'ns/one'), `ns/one ns/one@${D1}`)).toThrow(/instance id/);
   });
 
+  it('does not take a registry on this machine for the default one', () => {
+    expect(() => pinOne('localhost/one', `localhost/one docker.io/localhost/one@${D1}`)).toThrow(
+      /no digest of that/,
+    );
+  });
+
   it('takes the same digest given twice as one', () => {
     expect(pinOne('ns/one', `ns/one ns/one@${D1} docker.io/ns/one@${D1}`)).toBe(`ns/one@${D1}`);
   });
