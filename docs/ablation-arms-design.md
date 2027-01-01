@@ -1,8 +1,12 @@
 # Three more ablation arms: a design note
 
 **Status: a plan, with two of its three open choices answered on 2027-01-01
-(see the end); the time limit is open. Nothing here is built and no model has
-been called, and nothing here authorises a run or a model call.** What this page says about the pipeline was read by review
+(see the end); the time limit is open. The three arms are built in
+`src/arms.ts` (`buildOneTaskArm`, `writePathsOf`) with tests on fake stages, and
+wired to nothing: no command accepts them, a record cannot yet name their stubs
+or the paths they were given, and the harness does not yet list a checkout's
+top-level names for them. None has run and no model has been called, and
+nothing here authorises a run or a model call.** What this page says about the pipeline was read by review
 agents in the nexus-agents source on its main branch on 2027-01-01, and in
 `src/arms.ts` and `src/ablation-runner.ts` here. Nothing was run to confirm it.
 
