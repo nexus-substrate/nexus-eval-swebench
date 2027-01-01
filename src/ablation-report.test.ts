@@ -166,7 +166,9 @@ describe('readScoringRun', () => {
       ['keyed by another task', report('b__b-2', true)],
       ['two tasks', JSON.stringify({ 'a__a-1': { resolved: true }, 'b__b-2': { resolved: true } })],
       ['resolved is not a boolean', report('a__a-1', true, { resolved: 'true' })],
-      ['resolved is missing', JSON.stringify({ 'a__a-1': { patch_exists: true } })],
+      ['resolved is missing', JSON.stringify({ 'a__a-1': { patch_successfully_applied: true } })],
+      ['gradable is missing', JSON.stringify({ 'a__a-1': { resolved: true } })],
+      ['resolved but not gradable', report('a__a-1', true, { patch_successfully_applied: false })],
       ['nested too deep to read', `{"a__a-1":${'['.repeat(200000)}${']'.repeat(200000)}}`],
     ];
     for (const [name, text] of cases) {
@@ -176,6 +178,91 @@ describe('readScoringRun', () => {
         { instanceId: 'a__a-1', reason: 'the task report is not in the form the tool writes' },
       ]);
     }
+  });
+
+  it('calls it a fault when a report says unresolved and the summary does not', () => {
+    const report1 = { 'a__a-1': { report: report('a__a-1', false), log: APPLIED } };
+    const cases: [string, Record<string, unknown>][] = [
+      ['every list empty', { completed_ids: [], resolved_ids: [], unresolved_ids: [] }],
+      [
+        'listed as an error',
+        { completed_ids: ['a__a-1'], resolved_ids: [], unresolved_ids: [], error_ids: ['a__a-1'] },
+      ],
+      [
+        'listed as incomplete only',
+        { completed_ids: [], resolved_ids: [], unresolved_ids: [], incomplete_ids: ['a__a-1'] },
+      ],
+      ['unresolved but not completed', { completed_ids: [], resolved_ids: [], unresolved_ids: ['a__a-1'] }],
+      [
+        'in two outcome lists',
+        { completed_ids: ['a__a-1'], resolved_ids: ['a__a-1'], unresolved_ids: ['a__a-1'] },
+      ],
+    ];
+    for (const [name, over] of cases) {
+      const out = readScoringRun(input(report1, { summary: summary(over) }));
+      expect(out.verdicts, name).toEqual([{ instanceId: 'a__a-1', verdict: 'error' }]);
+      expect(out.faults, name).toEqual([
+        { instanceId: 'a__a-1', reason: 'the task report and the summary disagree' },
+      ]);
+    }
+  });
+
+  it('does not call a task resolved when the summary also lists it under another outcome', () => {
+    const task = { 'a__a-1': { report: report('a__a-1', true), log: APPLIED } };
+    for (const other of ['error_ids', 'unresolved_ids']) {
+      const out = readScoringRun(input(task, { summary: summary({ [other]: ['a__a-1'] }) }));
+      expect(out.verdicts, other).toEqual([{ instanceId: 'a__a-1', verdict: 'error' }]);
+      expect(out.faults, other).toHaveLength(1);
+    }
+    const notDone = readScoringRun(input(task, { summary: summary({ completed_ids: [] }) }));
+    expect(notDone.verdicts).toEqual([{ instanceId: 'a__a-1', verdict: 'error' }]);
+  });
+
+  it('records an ungradable test run as an error of its own kind, not as unresolved', () => {
+    const out = readScoringRun(
+      input({
+        'b__b-2': { report: report('b__b-2', false, { patch_successfully_applied: false }), log: APPLIED },
+      }),
+    );
+    expect(out.verdicts).toEqual([{ instanceId: 'b__b-2', verdict: 'error', ungradable: true }]);
+    expect(out.faults).toEqual([]);
+  });
+
+  it('calls it a fault when a task has no report and the summary does not list it as an error', () => {
+    const log = APPLIED + timedOut('a__a-1');
+    const cases: Record<string, unknown>[] = [
+      {},
+      { completed_ids: [], resolved_ids: [], unresolved_ids: [] },
+      { completed_ids: ['a__a-1'], resolved_ids: [], error_ids: ['a__a-1'] },
+    ];
+    for (const over of cases) {
+      const out = readScoringRun(input({ 'a__a-1': { log } }, { summary: summary(over) }));
+      expect(out.verdicts).toEqual([{ instanceId: 'a__a-1', verdict: 'error' }]);
+      expect(out.faults).toEqual([
+        {
+          instanceId: 'a__a-1',
+          reason: 'the task has no report and the summary does not list it as an error',
+        },
+      ]);
+    }
+  });
+
+  it('reads only lines in the tool form: anchored, and of the right level', () => {
+    const none = { completed_ids: [], resolved_ids: [], unresolved_ids: [], error_ids: ['a__a-1'] };
+    const run = (log: string) =>
+      readScoringRun(input({ 'a__a-1': { log } }, { summary: summary(none) })).verdicts[0]?.verdict;
+    // Text before the time, as a patch could print it, is not a line of the tool.
+    expect(run(`x ${TS} - INFO - >>>>> Patch Apply Failed:\n` + APPLIED + timedOut('a__a-1'))).toBe(
+      'timeout',
+    );
+    // An apply line at the wrong level is not the apply line.
+    expect(run(error('>>>>> Patch Apply Failed:') + APPLIED + timedOut('a__a-1'))).toBe('timeout');
+    // A timeout message at the wrong level is not the error line.
+    expect(
+      run(APPLIED + info('Error in evaluating model for a__a-1: a__a-1: Test timed out after 1800 seconds.')),
+    ).toBe('error');
+    // A log that is mostly line ends is read without trouble.
+    expect(run('\n'.repeat(200000) + FAILED)).toBe('patch_did_not_apply');
   });
 
   it('calls it a fault when the report and the summary disagree about resolved', () => {
@@ -196,7 +283,8 @@ describe('readScoringRun', () => {
         { summary: summary({ completed_ids: [], resolved_ids: [], empty_patch_ids: ['a__a-1'] }) },
       ),
     );
-    expect(out.faults.map((f) => f.reason)).toContain('the summary lists the patch as empty');
+    expect(out.faults).toEqual([{ instanceId: 'a__a-1', reason: 'the summary lists the patch as empty' }]);
+    expect(out.verdicts).toEqual([{ instanceId: 'a__a-1', verdict: 'error' }]);
   });
 
   it('refuses a summary it cannot use, since that is a failed scoring step and not zero resolved', () => {

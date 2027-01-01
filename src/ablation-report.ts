@@ -18,6 +18,12 @@
  *   controls can come before it, so the verdict is marked. It can turn one
  *   kind of failure into another, never a failure into a pass.
  *
+ * The summary is made by the tool from the same task reports, so checking one
+ * against the other shows a run whose files do not fit together, not a second
+ * opinion. And a run id used twice leaves the first run's reports in place:
+ * the caller must give each run a directory and a run id of its own, since
+ * this module cannot tell an old report from a new one.
+ *
  * Nothing here reads a file, runs a program or calls a model.
  *
  * @module ablation-report
@@ -52,6 +58,8 @@ export interface TaskVerdict {
   >;
   /** Set on a verdict read from a part of the log a patch can write into. */
   readonly fromPatchWritableLog?: true;
+  /** Set on an `error` where the tool ran the tests and could not grade their output. */
+  readonly ungradable?: true;
 }
 
 /** Something about a task that does not add up. Fixed text, never text from a file. */
@@ -106,8 +114,14 @@ function readSummary(text: string): Record<IdList, ReadonlySet<string>> {
   return lists;
 }
 
-/** `resolved` from a task report, or undefined when the report is not what the tool writes. */
-function resolvedOf(text: string, instanceId: string): boolean | undefined {
+interface Graded {
+  readonly resolved: boolean;
+  /** The tool's `patch_successfully_applied`: whether the test output could be graded. */
+  readonly gradable: boolean;
+}
+
+/** What a task report says, or undefined when the report is not what the tool writes. */
+function gradedOf(text: string, instanceId: string): Graded | undefined {
   const parsed = parse(text);
   if (!isObject(parsed)) return undefined;
   const keys = Object.keys(parsed);
@@ -115,7 +129,11 @@ function resolvedOf(text: string, instanceId: string): boolean | undefined {
   const entry = parsed[instanceId];
   if (!isObject(entry)) return undefined;
   const resolved = entry['resolved'];
-  return typeof resolved === 'boolean' ? resolved : undefined;
+  const gradable = entry['patch_successfully_applied'];
+  if (typeof resolved !== 'boolean' || typeof gradable !== 'boolean') return undefined;
+  // The tool never calls a task resolved when it could not grade the output.
+  if (resolved && !gradable) return undefined;
+  return { resolved, gradable };
 }
 
 // The tool's own lines: a time, a level, a message. Everything else in the log is copied-in output.
@@ -127,15 +145,24 @@ const ERROR_START = 'Error in evaluating model for ';
 function verdictFromLog(log: string, instanceId: string, timeoutSeconds: number): TaskVerdict {
   let applied: boolean | undefined;
   let lastError: string | undefined;
-  for (const line of log.split('\n')) {
-    const match = TOOL_LINE.exec(line);
-    if (match === null) continue;
-    const [, level, message] = match;
-    if (applied === undefined && level === 'INFO' && (message === APPLIED || message === APPLY_FAILED)) {
-      // Only the first such line counts: nothing a patch controls comes before it.
-      applied = message === APPLIED;
+  // Walked line by line without making a list of them: a log can be mostly line ends.
+  for (let start = 0; start <= log.length;) {
+    const found = log.indexOf('\n', start);
+    const end = found === -1 ? log.length : found;
+    // Every line of the tool's own starts with the year.
+    const first = log.charCodeAt(start);
+    if (first >= 48 && first <= 57) {
+      const match = TOOL_LINE.exec(log.slice(start, end));
+      if (match !== null) {
+        const [, level, message] = match;
+        if (applied === undefined && level === 'INFO' && (message === APPLIED || message === APPLY_FAILED)) {
+          // Only the first such line counts: nothing a patch controls comes before it.
+          applied = message === APPLIED;
+        }
+        if (level === 'ERROR' && message?.startsWith(ERROR_START) === true) lastError = message;
+      }
     }
-    if (level === 'ERROR' && message?.startsWith(ERROR_START) === true) lastError = message;
+    start = end + 1;
   }
   if (applied === false) return { instanceId, verdict: 'patch_did_not_apply' };
   const timedOut = `${ERROR_START}${instanceId}: ${instanceId}: Test timed out after ${String(timeoutSeconds)} seconds.`;
@@ -149,8 +176,9 @@ function verdictFromLog(log: string, instanceId: string, timeoutSeconds: number)
  * Gives each submitted patch a verdict.
  *
  * Throws when the summary cannot be used: that is a scoring step that failed,
- * not a run in which nothing was resolved. A task whose files do not add up
- * gets `error` and a fault, never `unresolved`.
+ * not a run in which nothing was resolved. A task whose report, log and place
+ * in the summary do not fit together gets `error` and one fault, never
+ * `unresolved`.
  */
 export function readScoringRun(input: ScoringRunInput): ScoringRun {
   if (input.submitted.length === 0) throw new Error('a scoring run needs at least one submitted instance');
@@ -167,28 +195,39 @@ export function readScoringRun(input: ScoringRunInput): ScoringRun {
 
   const verdicts: TaskVerdict[] = [];
   const faults: TaskFault[] = [];
+  const OUTCOMES = ['resolved_ids', 'unresolved_ids', 'error_ids', 'empty_patch_ids'] as const;
   for (const instanceId of input.submitted) {
     const fault = (reason: string): void => {
       faults.push({ instanceId, reason });
+      verdicts.push({ instanceId, verdict: 'error' });
     };
-    if (summary.empty_patch_ids.has(instanceId)) fault('the summary lists the patch as empty');
+    // The one outcome the summary gives the task, when it gives exactly one.
+    const listed = OUTCOMES.filter((name) => summary[name].has(instanceId));
+    const outcome = listed.length === 1 ? listed[0] : undefined;
+    const completed = summary.completed_ids.has(instanceId);
     const files = input.tasks.get(instanceId) ?? {};
-    if (files.report !== undefined) {
-      const resolved = resolvedOf(files.report, instanceId);
-      if (resolved === undefined) {
+    if (listed.includes('empty_patch_ids')) {
+      fault('the summary lists the patch as empty');
+    } else if (files.report !== undefined) {
+      const graded = gradedOf(files.report, instanceId);
+      if (graded === undefined) {
         fault('the task report is not in the form the tool writes');
-        verdicts.push({ instanceId, verdict: 'error' });
-      } else if (resolved !== summary.resolved_ids.has(instanceId)) {
+      } else if (!completed || outcome !== (graded.resolved ? 'resolved_ids' : 'unresolved_ids')) {
         fault('the task report and the summary disagree');
-        verdicts.push({ instanceId, verdict: 'error' });
+      } else if (graded.resolved) {
+        verdicts.push({ instanceId, verdict: 'resolved' });
+      } else if (graded.gradable) {
+        verdicts.push({ instanceId, verdict: 'unresolved' });
       } else {
-        verdicts.push({ instanceId, verdict: resolved ? 'resolved' : 'unresolved' });
+        // The tests ran and the tool could not grade what they printed: not a failed test.
+        verdicts.push({ instanceId, verdict: 'error', ungradable: true });
       }
     } else if (files.log !== undefined) {
-      verdicts.push(verdictFromLog(files.log, instanceId, input.timeoutSeconds));
+      if (outcome !== 'error_ids' || completed)
+        fault('the task has no report and the summary does not list it as an error');
+      else verdicts.push(verdictFromLog(files.log, instanceId, input.timeoutSeconds));
     } else {
       fault('the tool left no files for the task');
-      verdicts.push({ instanceId, verdict: 'error' });
     }
   }
   return { verdicts, faults, otherIdsInSummary: others.size };
