@@ -196,7 +196,8 @@ first run or a resumed one.
    `gold` on the picked tasks, with the network closed as it will be for the
    patches. A task whose reference fix does not pass cannot score anything and
    is reported as unusable, with the count. No agent patch is scored until this
-   has been done.
+   has been done. `nexus-eval-ablation-score-usable` reads that run and writes
+   the list of usable tasks. It has been run on made-up files only.
 6. **Score each arm's file** from a working directory made for that run, with a
    run id never used before, one worker, and its instances named. The tool's
    time limit is the only limit it sets: memory, processes and disk have to

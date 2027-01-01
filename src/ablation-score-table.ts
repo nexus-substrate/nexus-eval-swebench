@@ -28,7 +28,7 @@ import { join } from 'node:path';
 import { assertInstanceId, jsonLine } from './ablation-record.js';
 import { CUT_OFFS, PRE_SCORE_STATES, SCORE_VERDICTS } from './ablation-scoring.js';
 import type { CutOff, PreScoreState, ScoreVerdict } from './ablation-scoring.js';
-import { RUN_ID } from './ablation-score-read.js';
+import { RUN_ID } from './ablation-run-files.js';
 import { anyStubbedStagesOf, isAnyArmId } from './arms.js';
 import type { AnyArmId, OneTaskStubbedStage } from './arms.js';
 

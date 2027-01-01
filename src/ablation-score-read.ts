@@ -20,12 +20,17 @@
  */
 
 import { createHash } from 'node:crypto';
-import { dirname, join, sep } from 'node:path';
+import { join } from 'node:path';
 
 import { armModelName, assertInstanceId, jsonLine } from './ablation-record.js';
-import { openScoringRun } from './ablation-report.js';
-import type { TaskFault, TaskVerdict } from './ablation-report.js';
-import { assertApart } from './ablation-score-prep.js';
+import {
+  assertRunDirApart,
+  assertRunId,
+  decodeText,
+  parseRunTimeout,
+  readRunVerdicts,
+} from './ablation-run-files.js';
+import type { RunFilesDeps } from './ablation-run-files.js';
 import { ALL_ARM_IDS, isAnyArmId } from './arms.js';
 import type { AnyArmId } from './arms.js';
 
@@ -54,15 +59,8 @@ test output a patch controls; this command cannot tell a forged one.
 `;
 
 const MAX_RUNS_BYTES = 64 * 1024 * 1024;
-const MAX_SUMMARY_BYTES = 64 * 1024 * 1024;
-const MAX_REPORT_BYTES = 16 * 1024 * 1024;
-const MAX_LOG_BYTES = 64 * 1024 * 1024;
 
-export interface ScoreReadDeps {
-  /** The bytes of a plain file, at most `maxBytes`; undefined when nothing is at the path. Rejects otherwise. */
-  readonly readPlainIfThere: (path: string, maxBytes: number) => Promise<Uint8Array | undefined>;
-  /** The path with every link resolved as the system resolves it; undefined when it does not exist. */
-  readonly realPathIfThere: (path: string) => string | undefined;
+export interface ScoreReadDeps extends RunFilesDeps {
   readonly makeNewDir: (path: string) => Promise<void>;
   readonly writeNew: (path: string, text: string) => Promise<void>;
   readonly write: (text: string) => void;
@@ -81,9 +79,6 @@ const FLAGS = ['--run-dir', '--run-id', '--arm', '--runs', '--timeout', '--out']
 type Flag = (typeof FLAGS)[number];
 const isFlag = (arg: string): arg is Flag => (FLAGS as readonly string[]).includes(arg);
 
-/** A run id becomes a directory name and part of a file name, so it is held to plain characters. */
-export const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-
 function parseArgs(args: readonly string[]): Plan {
   const values = new Map<Flag, string>();
   for (let at = 0; at < args.length; at += 2) {
@@ -101,31 +96,17 @@ function parseArgs(args: readonly string[]): Plan {
     return value;
   };
   const runId = need('--run-id');
-  if (!RUN_ID.test(runId)) {
-    throw new Error(
-      '--run-id must be at most 64 letters, digits, ".", "_" or "-", and start with a letter or digit',
-    );
-  }
+  assertRunId(runId);
   const arm = need('--arm');
   if (!isAnyArmId(arm)) throw new Error('--arm names an arm that is not known');
-  const timeout = need('--timeout');
-  if (!/^[1-9][0-9]{0,6}$/.test(timeout)) throw new Error('--timeout must be a whole number of seconds');
   return {
     runDir: need('--run-dir'),
     runId,
     arm,
     runs: need('--runs'),
-    timeoutSeconds: Number(timeout),
+    timeoutSeconds: parseRunTimeout(need('--timeout')),
     out: need('--out'),
   };
-}
-
-function decode(bytes: Uint8Array, what: string): string {
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    throw new Error(`${what} is not UTF-8 text`);
-  }
 }
 
 /** The ids of the arm's runs that score-prep marked for scoring, in file order. */
@@ -161,74 +142,27 @@ export async function runScoreReadCli(args: readonly string[], deps: ScoreReadDe
     return 0;
   }
   const plan = parseArgs(args);
-  const exists = (path: string): string => {
-    const real = deps.realPathIfThere(path);
-    if (real === undefined) throw new Error('a directory that was named does not exist');
-    return real;
-  };
-  try {
-    assertApart(plan.runDir, plan.out, exists);
-  } catch (error) {
-    // The shared check words its refusal for another command's flags.
-    if (error instanceof Error && error.message.includes('must be apart')) {
-      throw new Error('--out and --run-dir must be apart', { cause: error });
-    }
-    throw error;
-  }
-  const realRunDir = exists(plan.runDir);
+  const realRunDir = assertRunDirApart(plan.runDir, plan.out, deps);
 
   const runsBytes = await deps.readPlainIfThere(plan.runs, MAX_RUNS_BYTES);
   if (runsBytes === undefined) throw new Error('the runs file is not there');
-  const submitted = submittedOf(decode(runsBytes, 'the runs file'), plan.arm);
+  const submitted = submittedOf(decodeText(runsBytes, 'the runs file'), plan.arm);
   // Written beside every verdict, so that a verdict cannot be counted with the runs of another batch.
   const runsSha256 = createHash('sha256').update(runsBytes).digest('hex');
   if (submitted.length === 0) throw new Error('the runs file marks no run of this arm for scoring');
 
-  /** A file of the run directory, read only when its directory really is inside the run directory. */
-  const readInside = async (path: string, maxBytes: number): Promise<Uint8Array | undefined> => {
-    const realDir = deps.realPathIfThere(dirname(path));
-    if (realDir === undefined) return undefined;
-    const base = realRunDir.endsWith(sep) ? realRunDir : realRunDir + sep;
-    if (realDir !== realRunDir && !realDir.startsWith(base)) {
-      throw new Error('a directory of the run leads outside the run directory');
-    }
-    return deps.readPlainIfThere(path, maxBytes);
-  };
-
-  // The evaluation replaces a slash in the model name; this harness's names have none.
-  const model = armModelName(plan.arm);
-  const summaryBytes = await readInside(join(plan.runDir, `${model}.${plan.runId}.json`), MAX_SUMMARY_BYTES);
-  if (summaryBytes === undefined) throw new Error('the summary of the run is not there');
-  const summary = decode(summaryBytes, 'the summary of the run');
-
-  const run = openScoringRun({ submitted, timeoutSeconds: plan.timeoutSeconds, summary });
-  const verdicts: TaskVerdict[] = [];
-  const faults: TaskFault[] = [];
-  // One task at a time, and nothing of a task is kept but its verdict: a run can hold many large logs.
-  for (const id of submitted) {
-    const dir = join(plan.runDir, 'logs', 'run_evaluation', plan.runId, model, id);
-    try {
-      const report = await readInside(join(dir, 'report.json'), MAX_REPORT_BYTES);
-      // The log decides only a task that has no report, so it is read only then.
-      const log =
-        report === undefined ? await readInside(join(dir, 'run_instance.log'), MAX_LOG_BYTES) : undefined;
-      const read = run.readTask(id, {
-        // A report that is not text is given as it is not: the reader then calls it out of form.
-        ...(report === undefined ? {} : { report: new TextDecoder('utf-8').decode(report) }),
-        // A log holds raw test output, which need not be text; what cannot be read becomes a mark.
-        ...(log === undefined ? {} : { log: new TextDecoder('utf-8').decode(log) }),
-      });
-      verdicts.push(read.verdict);
-      if (read.fault !== undefined) faults.push(read.fault);
-    } catch {
-      // One task whose files cannot be read must not cost every other task its verdict.
-      verdicts.push({ instanceId: id, verdict: 'error' });
-      faults.push({
-        instanceId: id,
-        reason: 'a file of the task could not be read as a plain file inside the run',
-      });
-    }
-  }
+  const { verdicts, faults, otherIdsInSummary } = await readRunVerdicts(
+    {
+      runDir: plan.runDir,
+      realRunDir,
+      runId: plan.runId,
+      // The evaluation replaces a slash in the model name; this harness's names have none.
+      model: armModelName(plan.arm),
+      submitted,
+      timeoutSeconds: plan.timeoutSeconds,
+    },
+    deps,
+  );
 
   const faulted = new Set(faults.map(({ instanceId }) => instanceId));
   const counts: Record<string, number> = {};
@@ -241,7 +175,7 @@ export async function runScoreReadCli(args: readonly string[], deps: ScoreReadDe
     submitted: submitted.length,
     verdicts: counts,
     faults,
-    otherIdsInSummary: run.otherIdsInSummary,
+    otherIdsInSummary,
   };
 
   await deps.makeNewDir(plan.out);
@@ -267,8 +201,8 @@ export async function runScoreReadCli(args: readonly string[], deps: ScoreReadDe
 
   const order = ['resolved', 'unresolved', 'patch_did_not_apply', 'timeout', 'error'];
   deps.write(`verdicts: ${order.map((name) => `${name} ${String(counts[name] ?? 0)}`).join(', ')}\n`);
-  if (run.otherIdsInSummary > 0) {
-    deps.write(`the summary lists ${String(run.otherIdsInSummary)} id(s) that were not submitted\n`);
+  if (otherIdsInSummary > 0) {
+    deps.write(`the summary lists ${String(otherIdsInSummary)} id(s) that were not submitted\n`);
   }
   if (faults.length > 0)
     deps.write(`${String(faults.length)} task(s) did not add up; see read-summary.json\n`);

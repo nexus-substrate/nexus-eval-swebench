@@ -175,19 +175,26 @@ Why each setting, as read in the source:
 - The summary is written to the working directory whatever `--report_dir`
   says, so the working directory is the run's directory.
 
-**Not built:** a command that reads this run. Its summary is
-`gold.<run id>.json` in the working directory; read its `resolved_ids` by hand,
-as text, after bringing it out as in S8.
+Bring the run's directory out as in S8, and read it on the laptop before any
+patch is scored, so that no verdict can influence the list:
+
+```sh
+node ~/nexus-eval-swebench/dist/ablation-score-usable-main.js \
+  --run-dir "$dest" --run-id gold-<date>-1 --timeout 1800 \
+  --rows-record ~/ablation/pilot-rows/rows-record.json --out ~/ablation/pilot-usable-1
+```
+
+It has been run on made-up files only. It writes `usable.txt`, the ids whose
+reference fix was resolved, and `usable-record.json` with the reason for every
+other picked task. Exit 3 means at least one is unusable. A task that did not
+add up (a lost file, an id left out of `--instance_ids`) says nothing about its
+reference fix: explain it and run this step again.
 
 A task whose reference fix is not resolved here cannot score any patch. Report
 it as unusable, with the count, and leave it out of every arm. So is a task
 whose image is missing or whose tests need the network: the network is not
 opened for it. **No agent patch is scored until this step has passed for the
 tasks that remain.**
-
-Write the ids whose reference fix passed into a file now, one per line
-(`~/ablation/pilot-usable.txt`), before any patch is scored, so that no verdict
-can influence the list. S9 reads it.
 
 ## S7. Score one arm at a time
 
@@ -271,8 +278,8 @@ When the last arm is out, revert the scoring machine to `clean` once more.
 
 ## S9. Join and count, on the laptop
 
-Give the command the file of usable ids from S6 and the verdicts of every arm
-that had a patch to score. An instance that is not in the file of usable ids is
+Give the command `usable.txt` from S6 and the verdicts of every arm
+that had a patch to score. An instance that is not in `usable.txt` is
 left out of every arm.
 
 ```sh
@@ -280,7 +287,7 @@ node ~/nexus-eval-swebench/dist/ablation-score-table-main.js \
   --runs ~/ablation/pilot-scoring/runs.jsonl \
   --verdicts ~/ablation/pilot-verdicts-full-1/verdicts.jsonl \
   --verdicts ~/ablation/pilot-verdicts-minus-qa-1/verdicts.jsonl \
-  --usable ~/ablation/pilot-usable.txt --out ~/ablation/pilot-table-1
+  --usable ~/ablation/pilot-usable-1/usable.txt --out ~/ablation/pilot-table-1
 ```
 
 **It has been run on made-up files only.** The rules were fixed before any patch
