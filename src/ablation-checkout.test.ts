@@ -220,7 +220,10 @@ describe('gitEnv', () => {
   const saved = { ...process.env };
 
   afterEach(() => {
-    process.env = { ...saved };
+    for (const name of Object.keys(process.env)) {
+      if (!(name in saved)) delete process.env[name];
+    }
+    Object.assign(process.env, saved);
   });
 
   it('passes on no token, no user configuration and no home directory', () => {

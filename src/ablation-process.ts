@@ -23,11 +23,13 @@
  */
 
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { createWriteStream, existsSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 
-import type { ChildJob } from './ablation-child.js';
+import { type ChildJob, OUTCOME_FD } from './ablation-child.js';
 import {
   type CloneInstance,
   type ClonedInstance,
@@ -37,7 +39,7 @@ import {
 import {
   type AblationOutcome,
   type AblationRecord,
-  ERROR_STAGES,
+  type ErrorStage,
   ISOLATIONS,
   type Isolation,
   MAX_PATCH_BYTES,
@@ -54,23 +56,44 @@ import type { RunOptions } from './ablation-runner.js';
 import { type ArmId, stubbedStagesOf } from './arms.js';
 import type { SweBenchInstance } from './types.js';
 
-/** The child writes its outcome to the file this variable names. */
-export const OUTCOME_FILE_ENV = 'ABLATION_OUTCOME_FILE';
-
 /** Environment names the child inherits when the caller lists nothing. No login reaches it. */
 export const DEFAULT_PASS_ENV = ['PATH', 'LANG', 'HTTPS_PROXY', 'NO_PROXY', 'SSL_CERT_FILE'] as const;
 
 /** Names that carry push access or change how programs load. Never passed. */
 const REFUSED_ENV =
-  /^(HOME|GH_TOKEN|GITHUB_TOKEN|SSH_AUTH_SOCK|NPM_TOKEN|NODE_OPTIONS|NODE_PATH|GIT_.*|LD_.*|NEXUS_.*)$/;
+  /^(HOME|ENV|BASH_ENV|SSH_AUTH_SOCK|NODE_OPTIONS|NODE_PATH|NODE_AUTH_TOKEN|NPM_TOKEN|CLAUDE_CONFIG_DIR|CODEX_HOME|(GH|GITHUB|GITLAB|GIT|LD|DYLD|XDG|NEXUS|ABLATION)_.*|(NPM|npm)_(CONFIG|config)_.*|PYTHON.*)$/;
 
 /** Settings directories and files from which a coding CLI may run code or start servers. */
-const AGENT_SETTINGS = ['.claude', '.mcp.json', '.codex', '.gemini', '.agy', '.cursor', '.vscode'];
+const AGENT_SETTINGS = [
+  '.claude',
+  '.mcp.json',
+  '.codex',
+  '.gemini',
+  '.agy',
+  '.agents',
+  '.cursor',
+  '.vscode',
+  '.opencode',
+  'opencode.json',
+  'opencode.jsonc',
+  '.aider.conf.yml',
+  '.env',
+];
 /** Instruction files a coding CLI may read as guidance. Recorded, not refused. */
-const AGENT_INSTRUCTIONS = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md'];
+const AGENT_INSTRUCTIONS = [
+  'AGENTS.md',
+  'CLAUDE.md',
+  'CLAUDE.local.md',
+  'GEMINI.md',
+  '.cursorrules',
+  '.github/copilot-instructions.md',
+];
+/** What a home directory named by the caller must not hold unless login exposure is accepted. */
+const PUSH_ACCESS = ['.ssh', '.config/gh', '.git-credentials', '.netrc', '.npmrc', '.aws'];
 
 const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
-const MAX_OUTCOME_BYTES = 2 * MAX_PATCH_BYTES;
+// JSON can write one byte of a patch as six, so the limit leaves room for a full-size patch.
+const MAX_OUTCOME_BYTES = 6 * MAX_PATCH_BYTES + 64 * 1024;
 const MAX_LOG_BYTES = 1024 * 1024;
 
 /** The harness itself failed. This is not a result for the instance, so there is no outcome. */
@@ -123,7 +146,6 @@ interface RunDirs {
   readonly data: string;
   readonly tmp: string;
   readonly home: string;
-  readonly outcomeFile: string;
 }
 
 /** The child's environment: the listed names, then the settings the harness owns. */
@@ -140,7 +162,6 @@ export function childEnv(dirs: Omit<RunDirs, 'root'>, passEnv: readonly string[]
     NEXUS_DATA_DIR: dirs.data,
     // The pipeline's scratch checkout goes here. It must not be inside the instance's checkout.
     NEXUS_TMPDIR: dirs.tmp,
-    [OUTCOME_FILE_ENV]: dirs.outcomeFile,
   };
 }
 
@@ -194,20 +215,36 @@ interface ChildRun {
   readonly job: ChildJob;
   readonly timeoutMs: number;
   readonly signal: AbortSignal | undefined;
-  readonly logFile: string | undefined;
+  readonly logDir: string | undefined;
+  readonly logName: string;
 }
+
+interface ChildResult {
+  readonly end: ChildEnd;
+  /** What the child wrote to its outcome pipe. Empty when it wrote too much. */
+  readonly output: string;
+}
+
+/** How long the outcome pipe may stay open after the child has exited. */
+const PIPE_GRACE_MS = 1000;
 
 /**
  * Runs the child in its own process group. The whole group is stopped when the
- * child ends, at the time limit, on abort, and when the parent is stopped.
+ * child exits, at the time limit, on abort, and when the parent is stopped. A
+ * program that leaves the group on purpose is not stopped: that needs a
+ * container, which is the caller's to provide.
+ *
+ * The outcome comes back on a pipe only the child holds, with a token the
+ * parent made for this run, so that nothing the pipeline starts can write it.
  */
-function runChild(run: ChildRun): Promise<ChildEnd> {
+function runChild(run: ChildRun): Promise<ChildResult> {
   return new Promise((resolve) => {
+    const token = randomBytes(24).toString('hex');
     const child = spawn(process.execPath, [run.entry], {
       cwd: run.cwd,
       env: run.env,
       detached: true,
-      stdio: ['pipe', 'ignore', run.logFile === undefined ? 'ignore' : 'pipe'],
+      stdio: ['pipe', 'ignore', run.logDir === undefined ? 'ignore' : 'pipe', 'pipe'],
     });
     const pid = child.pid;
     if (pid !== undefined) track(pid);
@@ -221,8 +258,20 @@ function runChild(run: ChildRun): Promise<ChildEnd> {
     if (run.signal?.aborted === true) onAbort();
     else run.signal?.addEventListener('abort', onAbort, { once: true });
 
-    if (run.logFile !== undefined && child.stderr !== null) {
-      const log = createWriteStream(run.logFile, { flags: 'wx' });
+    const chunks: Buffer[] = [];
+    let received = 0;
+    let overflow = false;
+    const pipe = child.stdio[OUTCOME_FD];
+    pipe?.on('data', (chunk: Buffer) => {
+      received += chunk.length;
+      if (received > MAX_OUTCOME_BYTES) overflow = true;
+      else chunks.push(chunk);
+    });
+    pipe?.on('error', () => undefined);
+
+    if (run.logDir !== undefined && child.stderr !== null) {
+      const file = join(run.logDir, `${run.logName}-${String(pid ?? 0)}.log`);
+      const log = createWriteStream(file, { flags: 'wx', mode: 0o600 });
       let written = 0;
       log.on('error', () => undefined);
       child.stderr.on('data', (chunk: Buffer) => {
@@ -234,19 +283,48 @@ function runChild(run: ChildRun): Promise<ChildEnd> {
       child.stderr.on('end', () => log.end());
     }
 
+    let settled = false;
     const finish = (result: ChildEnd): void => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       run.signal?.removeEventListener('abort', onAbort);
-      // Anything the child started and left behind is stopped with it.
-      killGroup(pid);
       if (pid !== undefined) untrack(pid);
-      resolve(end ?? result);
+      const output = overflow ? '' : Buffer.concat(chunks).toString('utf8');
+      resolve({ end: end ?? result, output: unwrap(output, token) });
     };
     child.on('error', () => finish('failed'));
-    child.on('close', (code) => finish(code === 0 ? 'exited' : 'failed'));
+    // `exit`, not `close`: something the child left behind may hold its error output open.
+    child.on('exit', (code) => {
+      // Anything the child started and left behind is stopped with it.
+      killGroup(pid);
+      const result: ChildEnd = code === 0 ? 'exited' : 'failed';
+      const grace = setTimeout(() => finish(result), PIPE_GRACE_MS);
+      pipe?.on('close', () => {
+        clearTimeout(grace);
+        finish(result);
+      });
+      if (pipe === null || pipe === undefined || pipe.destroyed) {
+        clearTimeout(grace);
+        finish(result);
+      }
+    });
     child.stdin?.on('error', () => undefined);
-    child.stdin?.end(JSON.stringify(run.job));
+    child.stdin?.end(JSON.stringify({ ...run.job, token }));
   });
+}
+
+/** Returns the outcome text only when it came wrapped with this run's token. */
+function unwrap(output: string, token: string): string {
+  try {
+    const parsed: unknown = JSON.parse(output);
+    if (isRecord(parsed) && parsed['token'] === token && typeof parsed['outcome'] === 'string') {
+      return parsed['outcome'];
+    }
+  } catch {
+    // Not a wrapped outcome.
+  }
+  return '';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -284,6 +362,7 @@ const PLAN_STATUSES: readonly PlanStatus[] = [
   'unapproved',
   UNMEASURED,
 ];
+const CHILD_ERROR_STAGES = ['none', 'prepare', 'pipeline'] as const satisfies readonly ErrorStage[];
 const TASK_KEYS = ['pending', 'in_progress', 'review', 'done', 'rejected'] as const;
 
 function taskCounts(value: unknown): TaskCounts | Unmeasured {
@@ -327,7 +406,8 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
   if (r['instanceId'] !== context.instanceId || r['arm'] !== context.arm) return undefined;
 
   const patchStatus = oneOf(r['patchStatus'], PATCH_STATUSES);
-  const errorStage = oneOf(r['errorStage'], ERROR_STAGES);
+  // Only the parent can say a run timed out or was refused.
+  const errorStage = oneOf(r['errorStage'], CHILD_ERROR_STAGES);
   if (patchStatus === undefined || errorStage === undefined || typeof r['pipelineThrew'] !== 'boolean') {
     return undefined;
   }
@@ -346,6 +426,8 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
     checkoutRemoved: UNMEASURED,
     isolation: UNMEASURED,
     agentFiles: UNMEASURED,
+    passedEnv: UNMEASURED,
+    homeSupplied: UNMEASURED,
     pipelineSelfReportedCompleted: flag(r['pipelineSelfReportedCompleted']),
     planStatus: oneOf(r['planStatus'], PLAN_STATUSES) ?? UNMEASURED,
     voteIterations: count(r['voteIterations']),
@@ -383,15 +465,21 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
   };
 }
 
-/** Reads the outcome file only if it is a regular file of a sane size. */
-async function readOutcomeFile(path: string): Promise<string | undefined> {
-  try {
-    const stat = await lstat(path);
-    if (!stat.isFile() || stat.size > MAX_OUTCOME_BYTES) return undefined;
-    return await readFile(path, 'utf8');
-  } catch {
-    return undefined;
+/**
+ * A home directory named by the caller must not be the operator's own, or hold
+ * push access, unless the caller has accepted that exposure by name.
+ */
+async function assertHome(home: string, isolation: Isolation): Promise<void> {
+  if (isolation === 'login-exposure-accepted') return;
+  const real = await realpath(home);
+  // The operator's home may not resolve; then it cannot be the same directory.
+  const own = await realpath(homedir()).catch(() => undefined);
+  if (real === own) {
+    throw new Error("the home directory for a run must not be the operator's own");
   }
+  const found = PUSH_ACCESS.filter((name) => existsSync(join(real, name)));
+  if (found.length > 0)
+    throw new Error(`the home directory for a run holds push access: ${found.join(', ')}`);
 }
 
 /** Agent settings and instruction files at the top of a checkout. */
@@ -412,7 +500,7 @@ export function createProcessRunner(
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const passEnv = config.passEnv ?? DEFAULT_PASS_ENV;
   // Fails here, before any run, when a refused name is listed.
-  childEnv({ data: '', tmp: '', home: '', outcomeFile: '' }, passEnv);
+  childEnv({ data: '', tmp: '', home: '' }, passEnv);
 
   return async ({ instance, arm, options, signal }) => {
     const { instanceId, repo, baseCommit, problemStatement } = instance;
@@ -420,7 +508,13 @@ export function createProcessRunner(
     const started = now();
     const stamp = (outcome: AblationOutcome, extra: Partial<AblationRecord>): AblationOutcome => ({
       prediction: outcome.prediction,
-      record: { ...outcome.record, isolation: config.isolation, ...extra },
+      record: {
+        ...outcome.record,
+        isolation: config.isolation,
+        passedEnv: passEnv.filter((name) => process.env[name] !== undefined),
+        homeSupplied: config.home !== undefined,
+        ...extra,
+      },
     });
     const errored = (stage: 'prepare' | 'timeout' | 'refused'): AblationOutcome =>
       buildErroredOutcome({
@@ -430,6 +524,8 @@ export function createProcessRunner(
         stage,
       });
 
+    if (config.home !== undefined) await assertHome(config.home, config.isolation);
+    if (config.logDir !== undefined) await mkdir(config.logDir, { recursive: true, mode: 0o700 });
     // One private directory per run holds everything, so nothing can be planted beside it.
     await mkdir(config.workRoot, { recursive: true });
     const root = await mkdtemp(join(config.workRoot, `${instanceId}-run-`));
@@ -438,7 +534,6 @@ export function createProcessRunner(
       data: join(root, 'data'),
       tmp: join(root, 'tmp'),
       home: config.home ?? join(root, 'home'),
-      outcomeFile: join(root, 'out', 'outcome.json'),
     };
     const removeAll = async (cloned?: ClonedInstance): Promise<boolean> => {
       const results = await Promise.allSettled([
@@ -458,17 +553,15 @@ export function createProcessRunner(
 
     let outcome: AblationOutcome;
     try {
+      if (dirname(cloned.directory) !== root) {
+        throw new HarnessFaultError('the clone is not inside the run directory');
+      }
       const agentFiles = findAgentFiles(cloned.directory);
       const found = [...agentFiles.settings, ...agentFiles.instructions];
       if (agentFiles.settings.length > 0) {
         outcome = stamp(errored('refused'), { agentFiles: found });
       } else {
-        for (const path of [
-          dirs.data,
-          dirs.tmp,
-          join(root, 'out'),
-          ...(config.home === undefined ? [dirs.home] : []),
-        ]) {
+        for (const path of [dirs.data, dirs.tmp, ...(config.home === undefined ? [dirs.home] : [])]) {
           await mkdir(path, { mode: 0o700 });
         }
         const job: ChildJob = {
@@ -480,27 +573,24 @@ export function createProcessRunner(
           ...(options !== undefined ? { options } : {}),
           ...(config.stageSettings !== undefined ? { stageSettings: config.stageSettings } : {}),
         };
-        const end = await runChild({
+        const { end, output } = await runChild({
           entry: config.childEntry,
           cwd: cloned.directory,
           env: childEnv(dirs, passEnv),
           job,
           timeoutMs,
           signal,
-          logFile:
-            config.logDir === undefined
-              ? undefined
-              : join(config.logDir, `${instanceId}-${arm}-${String(started)}.log`),
+          logDir: config.logDir,
+          logName: `${instanceId}-${arm}-${String(started)}`,
         });
         if (end === 'aborted') throw new HarnessFaultError('the run was cancelled');
         if (end === 'timeout') {
           outcome = stamp(errored('timeout'), { agentFiles: found });
         } else {
-          const text = end === 'exited' ? await readOutcomeFile(dirs.outcomeFile) : undefined;
           const read =
-            text === undefined
-              ? undefined
-              : readOutcome(text, { instanceId, arm, baseCommit, durationMs: now() - started });
+            end === 'exited' && output !== ''
+              ? readOutcome(output, { instanceId, arm, baseCommit, durationMs: now() - started })
+              : undefined;
           // The runner in the child records a failing pipeline itself, so anything else is a harness fault.
           if (read === undefined)
             throw new HarnessFaultError('the child process did not return a usable outcome');

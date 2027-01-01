@@ -16,7 +16,6 @@ import type { CloneInstance } from './ablation-checkout.js';
 import { MAX_PATCH_BYTES, UNMEASURED, buildErroredOutcome } from './ablation-record.js';
 import {
   HarnessFaultError,
-  OUTCOME_FILE_ENV,
   childEnv,
   createProcessRunner,
   findAgentFiles,
@@ -105,6 +104,27 @@ describe('readOutcome', () => {
     expect(record['agentFiles']).toBe(UNMEASURED);
   });
 
+  it("accepts the child's own prepare and pipeline failures", () => {
+    for (const stage of ['prepare', 'pipeline'] as const) {
+      const out = readOutcome(
+        written({ errorStage: stage, pipelineThrew: true, patchStatus: 'error' }),
+        CONTEXT,
+      );
+      expect(out?.record.errorStage).toBe(stage);
+    }
+  });
+
+  it('keeps the reported size of a patch dropped as oversize, and the base commit when well formed', () => {
+    const out = readOutcome(
+      written({ patchStatus: 'oversize', patchBytes: 5_000_000, baseSha: BASE }),
+      CONTEXT,
+    );
+    expect(out?.record.patchBytes).toBe(5_000_000);
+    expect(out?.record.baseSha).toBe(BASE);
+    expect(readOutcome(written({ baseSha: 'main' }), CONTEXT)?.record.baseSha).toBe(UNMEASURED);
+    expect(readOutcome(written({ warningCount: 'lots' }), CONTEXT)?.record.warningCount).toBe(0);
+  });
+
   it('keeps well-formed measured fields', () => {
     const counts = { pending: 0, in_progress: 0, review: 0, done: 2, rejected: 1 };
     const out = readOutcome(
@@ -150,6 +170,8 @@ describe('readOutcome', () => {
     ['a patch that is not text', written().replace('"model_patch":""', '"model_patch":5')],
     ['an unknown patch status', written({ patchStatus: 'fine' })],
     ['an unknown error stage', written({ errorStage: 'whatever' })],
+    ['a timeout only the parent can declare', written({ errorStage: 'timeout', pipelineThrew: true })],
+    ['a refusal only the parent can declare', written({ errorStage: 'refused', pipelineThrew: true })],
     ['a throw flag that is not a flag', written({ pipelineThrew: 'no' })],
     ['a throw flag that disagrees with the error stage', written({ pipelineThrew: true })],
     ['no record', JSON.stringify({ prediction: { model_patch: '' } })],
@@ -165,11 +187,14 @@ describe('childEnv', () => {
     data: '/run/data',
     tmp: '/run/tmp',
     home: '/run/home',
-    outcomeFile: '/run/out/outcome.json',
   };
 
   afterEach(() => {
-    process.env = { ...saved };
+    // Assigning a new object does not reach the real environment, so each name is put back.
+    for (const name of Object.keys(process.env)) {
+      if (!(name in saved)) delete process.env[name];
+    }
+    Object.assign(process.env, saved);
   });
 
   it('passes only the listed names, and sets the home and pipeline directories itself', () => {
@@ -181,7 +206,6 @@ describe('childEnv', () => {
       HOME: '/run/home',
       NEXUS_DATA_DIR: '/run/data',
       NEXUS_TMPDIR: '/run/tmp',
-      [OUTCOME_FILE_ENV]: '/run/out/outcome.json',
     });
   });
 
@@ -193,12 +217,22 @@ describe('childEnv', () => {
   it.each([
     'HOME',
     'GH_TOKEN',
+    'GH_HOST',
     'GITHUB_TOKEN',
+    'GITLAB_TOKEN',
     'SSH_AUTH_SOCK',
     'NPM_TOKEN',
+    'NODE_AUTH_TOKEN',
+    'npm_config_userconfig',
     'NODE_OPTIONS',
     'GIT_SSH_COMMAND',
     'LD_PRELOAD',
+    'DYLD_INSERT_LIBRARIES',
+    'BASH_ENV',
+    'XDG_CONFIG_HOME',
+    'PYTHONSTARTUP',
+    'CLAUDE_CONFIG_DIR',
+    'CODEX_HOME',
     'NEXUS_ALLOW_SIMULATE',
     'NEXUS_DATA_DIR',
   ])('refuses to pass %s', (name) => {
@@ -213,8 +247,10 @@ describe('findAgentFiles', () => {
       mkdirSync(join(dir, '.claude'));
       writeFileSync(join(dir, '.mcp.json'), '{}');
       writeFileSync(join(dir, 'AGENTS.md'), 'x');
+      writeFileSync(join(dir, 'opencode.json'), '{}');
+      writeFileSync(join(dir, '.env'), 'x');
       expect(findAgentFiles(dir)).toEqual({
-        settings: ['.claude', '.mcp.json'],
+        settings: ['.claude', '.mcp.json', 'opencode.json', '.env'],
         instructions: ['AGENTS.md'],
       });
     } finally {
@@ -255,7 +291,7 @@ describe('createProcessRunner', () => {
     });
   }
 
-  /** Writes a stand-in child script. `body` sees `job`, `fs`, and `write(value)` for the outcome file. */
+  /** Writes a stand-in child script. `body` sees `job`, `fs`, and `write(value)` for the outcome pipe. */
   function child(body: string): string {
     childCount += 1;
     const path = join(root, `child-${String(childCount)}.mjs`);
@@ -266,7 +302,8 @@ describe('createProcessRunner', () => {
         'let text = "";',
         'for await (const chunk of process.stdin) text += chunk;',
         'const job = JSON.parse(text);',
-        `const write = (value) => fs.writeFileSync(process.env.${OUTCOME_FILE_ENV}, JSON.stringify(value), { flag: "wx" });`,
+        'const write = (value, token = job.token) =>',
+        '  fs.writeSync(3, JSON.stringify({ token, outcome: JSON.stringify(value) }));',
         body,
       ].join('\n'),
     );
@@ -326,7 +363,11 @@ describe('createProcessRunner', () => {
     expect(seen.env['HOME']).toBe(join(runDir, 'home'));
     expect(seen.env['HOME']).not.toBe(process.env['HOME']);
     expect('ABLATION_TEST_SECRET' in seen.env).toBe(false);
-    expect(seen.job).toEqual({
+    const { token, ...job } = seen.job as { token: string };
+    expect(token).toMatch(/^[0-9a-f]{48}$/);
+    expect(out.record.passedEnv).toEqual(['PATH', 'SEEN_FILE']);
+    expect(out.record.homeSupplied).toBe(false);
+    expect(job).toEqual({
       instanceId: ID,
       repo: 'django/django',
       baseCommit: BASE,
@@ -334,7 +375,7 @@ describe('createProcessRunner', () => {
       arm: 'minus-vote',
       options: { maxQaIterations: 2 },
     });
-    expect(JSON.stringify(seen.job)).not.toContain('SECRET');
+    expect(JSON.stringify(job)).not.toContain('SECRET');
     expect(out.prediction).toEqual({
       instance_id: ID,
       model_name_or_path: 'nexus-agents+minus-vote',
@@ -390,20 +431,20 @@ describe('createProcessRunner', () => {
     ['writes nothing', ''],
     ['writes something that is not an outcome', 'write({ hello: 1 });'],
     ['writes an outcome for another instance', 'OTHER'],
-    ['writes an oversize outcome', `write({ pad: "x".repeat(${String(3 * MAX_PATCH_BYTES)}) });`],
+    ['writes more than the limit', `fs.writeSync(3, "x".repeat(${String(7 * MAX_PATCH_BYTES)}));`],
+    ['writes an outcome with the wrong token', 'BADTOKEN'],
     [
-      'leaves a link where the outcome should be',
-      `fs.writeFileSync("/tmp/ablation-link-target-${String(process.pid)}", "{}");
-       fs.symlinkSync("/tmp/ablation-link-target-${String(process.pid)}", process.env.${OUTCOME_FILE_ENV});`,
+      'writes an outcome without the wrapper',
+      'fs.writeSync(3, JSON.stringify({ prediction: {}, record: {} }));',
     ],
   ])('rejects as a harness fault, with no outcome, when the child %s', async (_name, body) => {
     const script = body
       .replace('GOOD', GOOD)
+      .replace('BADTOKEN', GOOD.replace(/\}\);\s*$/, '}, "0".repeat(48));'))
       .replace('OTHER', GOOD.replace('instanceId: job.instanceId, arm', "instanceId: 'x', arm"));
     const run = runner({ childEntry: child(script) });
     await expect(run({ instance: INSTANCE, arm: 'minus-qa' })).rejects.toBeInstanceOf(HarnessFaultError);
     expect(readdirSync(workRoot)).toEqual([]);
-    rmSync(`/tmp/ablation-link-target-${String(process.pid)}`, { force: true });
   });
 
   it('stops a child and what it started at the time limit, and records a timeout', async () => {
@@ -420,6 +461,7 @@ describe('createProcessRunner', () => {
     });
     expect(Date.now() - started).toBeLessThan(10000);
     expect(out.record.errorStage).toBe('timeout');
+    expect(out.record.agentFiles).toEqual([]);
     expect(out.record.pipelineThrew).toBe(true);
     expect(out.record.stubbed).toEqual(['qaReview']);
     expect(out.record.checkoutRemoved).toBe(true);
@@ -458,11 +500,104 @@ describe('createProcessRunner', () => {
   });
 
   it('keeps the error output of the child in a log file when asked', async () => {
-    const logDir = join(root, 'logs');
-    mkdirSync(logDir);
+    const logDir = join(root, 'logs', 'nested');
     const body = `process.stderr.write('hello from the child');\n${GOOD}`;
     await runner({ childEntry: child(body), logDir, now: () => 1234 })({ instance: INSTANCE, arm: 'full' });
-    expect(readFileSync(join(logDir, `${ID}-full-1234.log`), 'utf8')).toBe('hello from the child');
+    const logs = readdirSync(logDir);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatch(/^django__django-1-full-1234-\d+\.log$/);
+    expect(readFileSync(join(logDir, logs[0] ?? ''), 'utf8')).toBe('hello from the child');
+  });
+
+  it('does not wait for something the child left holding its error output', async () => {
+    const body = `
+      const { spawn } = await import('node:child_process');
+      spawn('sleep', ['30'], { stdio: ['ignore', 'ignore', 'inherit'], detached: true }).unref();
+      ${GOOD}
+      process.exit(0);`;
+    const started = Date.now();
+    const out = await runner({ childEntry: child(body), logDir: join(root, 'logs'), timeoutMs: 20000 })({
+      instance: INSTANCE,
+      arm: 'full',
+    });
+    expect(Date.now() - started).toBeLessThan(8000);
+    expect(out.record.errorStage).toBe('none');
+    expect(out.prediction.model_patch).toBe('diff\n');
+  });
+
+  it('accepts a full-size patch of characters that JSON writes long', async () => {
+    const body = GOOD.replace(
+      "model_patch: 'diff\\n'",
+      `model_patch: "\\u0001".repeat(${String(400 * 1024)})`,
+    );
+    const out = await runner({ childEntry: child(body) })({ instance: INSTANCE, arm: 'full' });
+    expect(out.record.patchBytes).toBe(400 * 1024);
+  });
+
+  it('ignores an outcome file planted beside the checkout', async () => {
+    const body = `
+      fs.mkdirSync('../out', { recursive: true });
+      fs.writeFileSync('../out/outcome.json', JSON.stringify({ forged: true }));
+      ${GOOD}`;
+    const out = await runner({ childEntry: child(body) })({ instance: INSTANCE, arm: 'full' });
+    expect(out.prediction.model_patch).toBe('diff\n');
+  });
+
+  it('does not give the outcome pipe to programs the child starts', async () => {
+    const probe = 'try { require("fs").writeSync(3, "forged"); process.exit(0); } catch { process.exit(7); }';
+    const body = `
+      const { spawnSync } = await import('node:child_process');
+      const probe = spawnSync(process.execPath, ['-e', ${JSON.stringify(probe)}]);
+      if (probe.status !== 7) process.exit(9);
+      ${GOOD}`;
+    const out = await runner({ childEntry: child(body) })({ instance: INSTANCE, arm: 'full' });
+    expect(out.record.errorStage).toBe('none');
+  });
+
+  describe('a home directory named by the caller', () => {
+    it('is used, recorded, and left in place', async () => {
+      const home = join(root, 'run-home');
+      mkdirSync(home);
+      writeFileSync(join(home, 'login'), 'x');
+      const seenFile = join(root, 'seen.json');
+      process.env['SEEN_FILE'] = seenFile;
+      let out;
+      try {
+        out = await runner({ home, isolation: 'dedicated-user' })({ instance: INSTANCE, arm: 'full' });
+      } finally {
+        delete process.env['SEEN_FILE'];
+      }
+      const seen = JSON.parse(readFileSync(seenFile, 'utf8')) as { env: Record<string, string> };
+      expect(seen.env['HOME']).toBe(home);
+      expect(out.record.homeSupplied).toBe(true);
+      expect(out.record.isolation).toBe('dedicated-user');
+      expect(existsSync(join(home, 'login'))).toBe(true);
+    });
+
+    it('is refused when it holds push access, unless that exposure is accepted by name', async () => {
+      const home = join(root, 'run-home');
+      mkdirSync(join(home, '.ssh'), { recursive: true });
+      await expect(runner({ home })({ instance: INSTANCE, arm: 'full' })).rejects.toThrow(
+        /push access: \.ssh/,
+      );
+      const out = await runner({ home, isolation: 'login-exposure-accepted' })({
+        instance: INSTANCE,
+        arm: 'full',
+      });
+      expect(out.record.isolation).toBe('login-exposure-accepted');
+    });
+
+    it("is refused when it is the operator's own", async () => {
+      const home = join(root, 'operator');
+      mkdirSync(home);
+      const saved = process.env['HOME'];
+      process.env['HOME'] = home;
+      try {
+        await expect(runner({ home })({ instance: INSTANCE, arm: 'full' })).rejects.toThrow(/operator's own/);
+      } finally {
+        process.env['HOME'] = saved;
+      }
+    });
   });
 
   it('records a failed clone as a failed prepare and starts no child', async () => {

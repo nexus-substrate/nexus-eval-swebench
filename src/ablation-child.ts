@@ -19,6 +19,13 @@ import type { AblationOutcome } from './ablation-record.js';
 import { type RunOptions, type RunPipeline, runInstance } from './ablation-runner.js';
 import { type ArmId, isArmId } from './arms.js';
 
+/**
+ * The descriptor the child writes its outcome to. The parent opens it as a pipe.
+ * Node marks inherited descriptors close-on-exec at startup, so programs the
+ * pipeline starts do not get it.
+ */
+export const OUTCOME_FD = 3;
+
 /** What the parent sends on the child's standard input, as one JSON object. */
 export interface ChildJob {
   readonly instanceId: string;

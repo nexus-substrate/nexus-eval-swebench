@@ -83,6 +83,10 @@ export interface AblationRecord {
   readonly isolation: Isolation | Unmeasured;
   /** Agent instruction or settings files found in the checkout. Set by the process runner. */
   readonly agentFiles: readonly string[] | Unmeasured;
+  /** Names, never values, of the environment variables the run could read. Set by the process runner. */
+  readonly passedEnv: readonly string[] | Unmeasured;
+  /** Whether the caller named the home directory the run used. Set by the process runner. */
+  readonly homeSupplied: boolean | Unmeasured;
   /**
    * What the pipeline said about its own run. Not the SWE-bench verdict. In an
    * arm with a stubbed review it rests on that stub.
@@ -201,6 +205,8 @@ export function buildAblationOutcome(input: RecordInput): AblationOutcome {
     checkoutRemoved: UNMEASURED,
     isolation: UNMEASURED,
     agentFiles: UNMEASURED,
+    passedEnv: UNMEASURED,
+    homeSupplied: UNMEASURED,
     // A run whose capture was tampered with does not get to report success.
     pipelineSelfReportedCompleted: tampered ? false : result.completed,
     planStatus: planStatusOf(result, stubbed.includes('vote')),
@@ -243,6 +249,8 @@ export function buildErroredOutcome(
     checkoutRemoved: UNMEASURED,
     isolation: UNMEASURED,
     agentFiles: UNMEASURED,
+    passedEnv: UNMEASURED,
+    homeSupplied: UNMEASURED,
     pipelineSelfReportedCompleted: UNMEASURED,
     planStatus: UNMEASURED,
     voteIterations: UNMEASURED,
