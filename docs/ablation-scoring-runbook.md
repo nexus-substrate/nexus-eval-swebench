@@ -3,9 +3,8 @@
 **Status: a draft that has never been carried out.** No scoring machine has been
 made, no image has been fetched, the evaluation tool has not been run by this
 project, and no patch has been scored. The tool's behaviour described here was
-read from its source at one commit and not tried. The network guard of S5 is
-marked **not built**; until it is, this cannot be followed end to end. The
-commands of ours have been run on made-up files only. Read `docs/ablation-scoring-design.md` first: it gives the
+read from its source at one commit and not tried. The network guard has
+been tried on stand-in networks only, never on the laptop. The commands of ours have been run on made-up files only. Read `docs/ablation-scoring-design.md` first: it gives the
 reasons, and this file only orders steps 3 to 8 of its plan.
 
 It takes over where `docs/ablation-vm-runbook.md` ends, after "Getting the
@@ -46,6 +45,39 @@ steps do. No CLI sign-in, no `docker login`, no registry or dataset token, ever.
 Size its disk for the images: their sizes are not known yet. Its memory and
 disk are the only limit on a test besides time, since the tool sets none on a
 container.
+
+Its network and its guard are in `scoring/guard/` of this repository. The guard
+is a table of firewall rules on the laptop, `scoring_guard`, in two states:
+`open.nft` leaves the internet open to the machine and refuses it the laptop and
+the local network; `closed.nft` refuses it everything. Load the first before the
+machine's network exists:
+
+```sh
+cd ~/nexus-eval-swebench/scoring/guard
+sudo python3 test.py                      # tries both on networks of its own; must end "all as wanted"
+sudo nft -f open.nft
+virsh net-define network.xml && virsh net-start scoring-net
+```
+
+Do not set the network to start by itself: rules loaded by hand are gone after
+the laptop restarts, and the network would then come up with no guard. After a
+restart, load the guard of the step you are in, and only then start the network.
+The guard has a table and a bridge of its own, and loading it leaves the agent
+machine's guard alone. Do not edit the files of one into the other.
+
+Copy `check.py` to the machine, and look at the guard from inside before going
+on. Give the
+laptop's own address on the local network and that of something else there, such
+as the router:
+
+```sh
+python3 check.py open <laptop address> <router address>     # must exit 0
+```
+
+`test.py` shows what the rules do by themselves. Only `check.py` shows how they
+get on with the laptop's other firewall rules, libvirt's and the container
+engine's among them, and that has never been tried. If anything is not as it
+should be, stop: do not loosen the guard to get on.
 
 ## S2. Install the tool at the pinned commit, in the machine
 
@@ -201,23 +233,35 @@ scored.
 A digest fixes which image runs, not who built it. The first digest is taken on
 trust from a tag.
 
-## S5. Close the network, then take the clean snapshot, on the laptop — not built
+## S5. Close the network, then take the clean snapshot, on the laptop
 
-Refuse the scoring machine's outbound traffic from the laptop that hosts it,
-where the machine cannot undo it: the internet, the local network and the
-laptop itself, name lookups and IPv6 included. Refuse, do not silently drop, or
-the tool waits. The tool gives a test container the engine's default network,
-so this is the only thing between a test and everything else.
+Refuse the scoring machine's traffic from the laptop that hosts it, where the
+machine cannot undo it: the internet, the local network and the laptop itself,
+name lookups and IPv6 included. The tool gives a test container the engine's
+default network, so this is the only thing between a test and everything else.
 
-**No guard for this exists.** The guard in the pilot runbook does a different
-job (it leaves the internet open) and must not be adapted by loading an edited
-copy of its file: that file begins by deleting its own table, which is the
-agent machine's guard. A scoring guard needs a table name of its own and the
-scoring machine's own bridge. Until one is written and tried, stop here.
+```sh
+sudo nft -f ~/nexus-eval-swebench/scoring/guard/closed.nft
+```
 
-A guard loaded by hand is gone after the laptop restarts. Check from inside the
-machine that an outbound connection is refused now, and again before every
-call in S6 and S7.
+A connection the machine made before this ends with it. The laptop can still
+reach the machine, which can answer it and ask it for an address, and nothing
+more. In the machine:
+
+```sh
+python3 check.py closed <laptop address> <router address>   # must exit 0
+```
+
+Run that check again before every call in S6 and S7: a restart of the laptop,
+or another program that reloads the firewall, takes the guard away.
+
+Traffic is refused and not dropped, so that the tool does not wait for an
+answer. For anything but TCP the laptop's kernel sends only about one refusal a
+second, so a test that looks up many names can still wait for some of them. It
+is the same for every arm and for the reference fix.
+
+The network is opened again only after the machine has been reverted to `clean`,
+with `open.nft`, never by removing the table.
 
 Then shut the machine down and take a snapshot named `clean`: tool in place,
 images fetched, network closed, no rows file and no patch on it.

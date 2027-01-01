@@ -1,0 +1,46 @@
+# The scoring machine's guard while it is being set up: the internet is open to it, and nothing
+# else is. Never load this while a patch, or anything a patch has touched, is on the machine.
+#
+# Loading it replaces this table as one step, and touches no other table.
+# network.xml names the bridge. test.py tries these rules; check.py is for the guest.
+
+table inet scoring_guard
+delete table inet scoring_guard
+table inet scoring_guard {
+  chain input {
+    type filter hook input priority filter - 10; policy accept;
+    iifname != "virbr-scr" return
+    # Answers to connections the laptop began, and nothing the guest began.
+    ct state established ct direction reply accept
+    meta nfproto ipv4 udp sport 68 udp dport 67 accept
+    meta nfproto ipv4 udp dport 53 accept
+    meta nfproto ipv4 tcp dport 53 accept
+    meta l4proto tcp counter reject with tcp reset
+    counter reject with icmpx admin-prohibited
+  }
+
+  chain forward {
+    type filter hook forward priority filter - 10; policy accept;
+    iifname "virbr-scr" goto outward
+    oifname "virbr-scr" goto inward
+  }
+
+  chain outward {
+    meta nfproto ipv6 meta l4proto tcp counter reject with tcp reset
+    meta nfproto ipv6 counter reject with icmpx admin-prohibited
+    ip daddr {
+      0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+      172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3
+    } goto refuse
+  }
+
+  chain inward {
+    ct state established ct direction reply accept
+    goto refuse
+  }
+
+  chain refuse {
+    meta l4proto tcp counter reject with tcp reset
+    counter reject with icmpx admin-prohibited
+  }
+}
