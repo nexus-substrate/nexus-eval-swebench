@@ -1,7 +1,13 @@
 /**
- * The checkout step for the ablation runner: clones an instance's repository
- * at its base commit into its own scratch directory and builds the real
- * pipeline stages with that directory as their target.
+ * The checkout step for the ablation runner: fetches the base commit of an
+ * instance's repository, and nothing else, into its own scratch directory and
+ * builds the real pipeline stages with that directory as their target.
+ *
+ * Only the base commit is in the checkout, so the commit that fixed the issue
+ * is not. This does not close the network: a process with network access can
+ * still fetch later history or read the fix on the web. The checkout is
+ * shallow, so a project that derives its version from git history may see a
+ * different version than in a full clone.
  *
  * THIS IS NOT ENOUGH TO RUN AN INSTANCE. The stage target binds only the
  * implement, review, quality gate and security scan stages to the checkout.
@@ -213,8 +219,8 @@ export async function assertOutsideRepository(
 }
 
 /**
- * Returns a function that clones one instance's repository at its base commit.
- * The clone goes into a new directory under `parent`, or under the work root.
+ * Returns a function that fetches the base commit of one instance's repository.
+ * The checkout goes into a new directory under `parent`, or under the work root.
  */
 export function createClone(config: CloneConfig): CloneInstance {
   const timeout = config.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
@@ -232,20 +238,22 @@ export function createClone(config: CloneConfig): CloneInstance {
     const directory = await mkdtemp(join(parent ?? config.workRoot, `${instanceId}-`));
     const remove = (): Promise<void> => rm(directory, { recursive: true, force: true });
     try {
-      // No checkout during clone, so the only tree ever written is the base commit.
-      await git(config.workRoot, [
+      // Only the base commit is fetched: no later history, no other branch and no tag,
+      // so the commit that fixed the issue is not in the checkout.
+      await git(config.workRoot, ['init', '--quiet', '--template=', '--', directory]);
+      await git(directory, [
         '-c',
         'core.hooksPath=/dev/null',
         '-c',
         'core.fsmonitor=false',
-        'clone',
+        'fetch',
         '--quiet',
-        '--no-checkout',
+        '--depth=1',
+        '--no-tags',
         '--no-recurse-submodules',
-        '--template=',
         '--',
         source(repo),
-        directory,
+        baseCommit,
       ]);
       await git(directory, [
         '-c',
@@ -255,10 +263,13 @@ export function createClone(config: CloneConfig): CloneInstance {
         'checkout',
         '--quiet',
         '--detach',
-        baseCommit,
+        'FETCH_HEAD',
       ]);
       const head = await git(directory, ['rev-parse', 'HEAD']);
       if (head !== baseCommit) throw new Error('checkout is not at the base commit');
+      // These hold the source address and the operator's user and host name.
+      await rm(join(directory, '.git', 'FETCH_HEAD'), { force: true });
+      await rm(join(directory, '.git', 'logs'), { recursive: true, force: true });
       return { directory, dispose: remove };
     } catch (error) {
       // A failed removal would leave untrusted files behind, so it is reported, not hidden.
