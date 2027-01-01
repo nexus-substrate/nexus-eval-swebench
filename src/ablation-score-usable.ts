@@ -9,7 +9,9 @@
  *
  * The run directory comes from a machine that ran the repositories' tests, so
  * it is untrusted: see `ablation-run-files.ts`. Which instances were to be run
- * is taken from the record of the caller's own rows file, never from the run.
+ * is taken from the caller's own files, never from the run. That the run was
+ * made from the rows given here, and with the time limit given, cannot be seen
+ * in what it left behind. Neither can a run whose files were altered.
  *
  * It runs no program and calls no model. It has been tried on made-up files
  * only, never on files the evaluation wrote.
@@ -27,8 +29,9 @@ import {
   readRunVerdicts,
 } from './ablation-run-files.js';
 import type { RunFilesDeps } from './ablation-run-files.js';
-import { ROW_REFUSALS } from './ablation-score-rows.js';
+import { MAX_ROWS_BYTES, ROW_REFUSALS } from './ablation-score-rows.js';
 import type { RowRefusal } from './ablation-score-rows.js';
+import { parseRows } from './ablation-tasks.js';
 
 /** The name the evaluation gives its run of the reference fixes. */
 const REFERENCE_MODEL = 'gold';
@@ -37,12 +40,13 @@ const MAX_ROWS_RECORD_BYTES = 16 * 1024 * 1024;
 export const SCORE_USABLE_HELP = `nexus-eval-ablation-score-usable: list the instances whose reference fix passed
 
 Usage:
-  nexus-eval-ablation-score-usable --run-dir <dir> --run-id <id> --rows-record <file>
-      --timeout <seconds> --out <new dir>
+  nexus-eval-ablation-score-usable --run-dir <dir> --run-id <id> --rows <file>
+      --rows-record <file> --timeout <seconds> --out <new dir>
 
   --run-dir <dir>        What the evaluation's run of the reference fixes left behind.
   --run-id <id>          The run id that run was given.
-  --rows-record <file>   rows-record.json, as score-rows wrote it beside the rows that were run.
+  --rows <file>          The rows file that run was given, your own copy of it.
+  --rows-record <file>   rows-record.json, as score-rows wrote it when that file was first made.
   --timeout <seconds>    The time limit that run was given.
   --out <new dir>        Where to write. It must not exist yet, and must be apart from --run-dir.
   --help
@@ -51,10 +55,14 @@ Writes usable.txt (one id per line, for the results table) and usable-record.jso
 Every picked instance that is not listed in usable.txt is unusable, and left out of every arm.
 Run it before any patch is scored, so that no verdict can influence the list.
 Exit 0: every picked instance is usable.
-Exit 3: written, with at least one picked instance unusable. A task that did not add up (a lost
-        file, an id that was not run) says nothing about its reference fix: explain it, and run the
-        reference fixes again, before going on.
+Exit 3: written, but a picked instance is unusable, or the run lists an id that is not in the rows,
+        which means it was made from another file. An error (a lost file, an id that was not run, a
+        fault of the machine) may say nothing about the reference fix: explain each, and run all the
+        reference fixes again under a new run id, before going on.
 Exit 2: refused or failed. A failure while writing leaves --out incomplete, and says so.
+It checks that the rows hold the instances of the record. It cannot check that the run was made from
+them, or with this time limit. Whoever can write to the run directory can make an unusable instance
+look usable, and nothing here can tell.
 It scores nothing itself and calls no model.
 `;
 
@@ -66,13 +74,14 @@ export interface ScoreUsableDeps extends RunFilesDeps {
   readonly write: (text: string) => void;
 }
 
-const FLAGS = ['--run-dir', '--run-id', '--rows-record', '--timeout', '--out'] as const;
+const FLAGS = ['--run-dir', '--run-id', '--rows', '--rows-record', '--timeout', '--out'] as const;
 type Flag = (typeof FLAGS)[number];
 const isFlag = (arg: string): arg is Flag => (FLAGS as readonly string[]).includes(arg);
 
 interface Plan {
   readonly runDir: string;
   readonly runId: string;
+  readonly rows: string;
   readonly rowsRecord: string;
   readonly timeoutSeconds: number;
   readonly out: string;
@@ -97,6 +106,7 @@ function parseArgs(args: readonly string[]): Plan {
   const plan = {
     runDir: need('--run-dir'),
     runId: need('--run-id'),
+    rows: need('--rows'),
     rowsRecord: need('--rows-record'),
     timeoutSeconds: parseRunTimeout(need('--timeout')),
     out: need('--out'),
@@ -112,6 +122,7 @@ interface RowsRecord {
   readonly refused: ReadonlyMap<string, RowRefusal>;
 }
 
+const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const isIds = (value: unknown): value is string[] =>
@@ -151,6 +162,15 @@ function readRowsRecord(text: string): RowsRecord {
   return { rowsSha256, picked, accepted: taken, refused: reasons };
 }
 
+/** The rows the run was given must be those of the record: the same instances, each once. */
+function assertRowsOf(record: RowsRecord, text: string): void {
+  const ids = parseRows(text).map((row) => row['instance_id']);
+  const known = ids.every((id) => typeof id === 'string' && record.accepted.has(id));
+  if (!known || ids.length !== record.accepted.size || new Set(ids).size !== ids.length) {
+    throw new Error('the rows file does not hold the instances its record says were taken');
+  }
+}
+
 export async function runScoreUsableCli(args: readonly string[], deps: ScoreUsableDeps): Promise<number> {
   if (args.length === 1 && args[0] === '--help') {
     deps.write(SCORE_USABLE_HELP);
@@ -161,6 +181,9 @@ export async function runScoreUsableCli(args: readonly string[], deps: ScoreUsab
   const recordBytes = await deps.readPlainIfThere(plan.rowsRecord, MAX_ROWS_RECORD_BYTES);
   if (recordBytes === undefined) throw new Error('the rows record is not there');
   const rows = readRowsRecord(decodeText(recordBytes, 'the rows record'));
+  const rowsBytes = await deps.readPlainIfThere(plan.rows, MAX_ROWS_BYTES);
+  if (rowsBytes === undefined) throw new Error('the rows file is not there');
+  assertRowsOf(rows, decodeText(rowsBytes, 'the rows file'));
 
   const { verdicts, faults, otherIdsInSummary } = await readRunVerdicts(
     {
@@ -173,22 +196,27 @@ export async function runScoreUsableCli(args: readonly string[], deps: ScoreUsab
     },
     deps,
   );
-  const verdictOf = new Map(verdicts.map(({ instanceId, verdict }) => [instanceId, verdict]));
-  const usable = rows.picked.filter((id) => verdictOf.get(id) === 'resolved');
+  const readOf = new Map(verdicts.map((read) => [read.instanceId, read]));
+  const usable = rows.picked.filter((id) => readOf.get(id)?.verdict === 'resolved');
   const unusable = rows.picked
-    .filter((id) => verdictOf.get(id) !== 'resolved')
+    .filter((id) => readOf.get(id)?.verdict !== 'resolved')
     .map((instanceId) => {
       const refusal = rows.refused.get(instanceId);
+      const read = readOf.get(instanceId);
       return {
         instanceId,
-        because: refusal === undefined ? (verdictOf.get(instanceId) ?? 'error') : `row_${refusal}`,
+        because: refusal === undefined ? (read?.verdict ?? 'error') : `row_${refusal}`,
+        ...(read?.ungradable === true ? { ungradable: true } : {}),
+        ...(read?.fromPatchWritableLog === true ? { fromPatchWritableLog: true } : {}),
       };
     });
   const record = {
     runId: plan.runId,
     timeoutSeconds: plan.timeoutSeconds,
-    rowsRecordSha256: createHash('sha256').update(recordBytes).digest('hex'),
-    rowsSha256: rows.rowsSha256,
+    rowsRecordSha256: sha256(recordBytes),
+    // The file the run was given. It differs from the first one once the images are pinned in it.
+    rowsSha256: sha256(rowsBytes),
+    firstRowsSha256: rows.rowsSha256,
     usable,
     unusable,
     faults,
@@ -206,14 +234,17 @@ export async function runScoreUsableCli(args: readonly string[], deps: ScoreUsab
   // Ids passed the instance-id check, and every reason is from a fixed list.
   deps.write(`usable: ${String(usable.length)} of ${String(rows.picked.length)} picked instances\n`);
   for (const { instanceId, because } of unusable) deps.write(`unusable ${instanceId}: ${because}\n`);
-  if (faults.length > 0) {
+  const errors = unusable.filter(({ because }) => because === 'error').length;
+  if (errors > 0) {
     deps.write(
-      `${String(faults.length)} task(s) did not add up (see usable-record.json) ` +
-        'and say nothing about the reference fix\n',
+      `${String(errors)} task(s) ended in an error, which may say nothing about the reference fix: ` +
+        'explain each (see usable-record.json) before using this list\n',
     );
   }
   if (otherIdsInSummary > 0) {
-    deps.write(`the summary lists ${String(otherIdsInSummary)} id(s) that are not in the rows\n`);
+    deps.write(
+      `the run lists ${String(otherIdsInSummary)} id(s) that are not in the rows: it was made from another file\n`,
+    );
   }
-  return unusable.length > 0 ? 3 : 0;
+  return unusable.length > 0 || otherIdsInSummary > 0 ? 3 : 0;
 }

@@ -181,20 +181,34 @@ patch is scored, so that no verdict can influence the list:
 ```sh
 node ~/nexus-eval-swebench/dist/ablation-score-usable-main.js \
   --run-dir "$dest" --run-id gold-<date>-1 --timeout 1800 \
+  --rows <your copy of the rows file the run was given> \
   --rows-record ~/ablation/pilot-rows/rows-record.json --out ~/ablation/pilot-usable-1
 ```
 
 It has been run on made-up files only. It writes `usable.txt`, the ids whose
 reference fix was resolved, and `usable-record.json` with the reason for every
-other picked task. Exit 3 means at least one is unusable. A task that did not
-add up (a lost file, an id left out of `--instance_ids`) says nothing about its
-reference fix: explain it and run this step again.
+other picked task. Exit 3 means at least one is unusable, or that the run lists
+an id that is not in the rows, which means it was made from another file.
+
+An `error` may say nothing about the reference fix: a lost file, an id left out
+of `--instance_ids` and a fault of the container engine all end as one. Explain
+each. To run this step again, run every id under a new run id, and give the new
+directories the next attempt number. Say how often it was run and why: running
+it until a fix that fails now and then has passed would choose the tasks by luck.
+
+The command cannot see whether the run was made from that rows file or with that
+time limit. Whoever can write to the run's directory, a container that got out
+included, can make an unusable task look usable, and nothing here can tell.
 
 A task whose reference fix is not resolved here cannot score any patch. Report
 it as unusable, with the count, and leave it out of every arm. So is a task
 whose image is missing or whose tests need the network: the network is not
 opened for it. **No agent patch is scored until this step has passed for the
 tasks that remain.**
+
+Then `virsh destroy` the machine and revert it to `clean`, and copy the rows
+file in again. The reference-fix run executed the repositories' code as root in
+containers, so the first arm must not be scored on the machine it left.
 
 ## S7. Score one arm at a time
 
@@ -271,7 +285,8 @@ looking at any total, and score every arm again on all its tasks, from S7, under
 new run ids. Scoring only the tasks or the arm that did badly gives them another
 try. Keep the discarded run and report that it happened. The number at the end
 of a run id and of the directories in S8 and S9 is the attempt: raise it for
-every arm at once. S9 prints the run id each arm's verdicts came from; check
+every arm at once. When S6 was run again too, S9 takes the newest
+`usable.txt`. S9 prints the run id each arm's verdicts came from; check
 that they are all of the same attempt.
 
 When the last arm is out, revert the scoring machine to `clean` once more.
@@ -321,7 +336,8 @@ it also prints how they did instance by instance.
 ## What this does not give you
 
 - **A conclusion.** The table counts. It gives no rate, no interval and no test.
-- **Proof that a resolved verdict is true.** Grading reads test output that the
+- **Proof that a resolved verdict is true.** This holds for the reference-fix
+  run as for a patch. Grading reads test output that the
   patch's own code can write. A patch that forges passing output cannot be
   told from one that passes.
 - **Limits on a test's memory, processes or disk.** Only time is limited.

@@ -99,12 +99,13 @@ function parseArgs(args: readonly string[]): Plan {
   assertRunId(runId);
   const arm = need('--arm');
   if (!isAnyArmId(arm)) throw new Error('--arm names an arm that is not known');
+  const timeoutSeconds = parseRunTimeout(need('--timeout'));
   return {
     runDir: need('--run-dir'),
     runId,
     arm,
     runs: need('--runs'),
-    timeoutSeconds: parseRunTimeout(need('--timeout')),
+    timeoutSeconds,
     out: need('--out'),
   };
 }
