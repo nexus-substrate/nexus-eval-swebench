@@ -1,9 +1,9 @@
 # Three more ablation arms: a design note
 
-**Status: a plan. Nothing here is built and no model has been called.** What
-this page says about the pipeline was read in the nexus-agents source on
-2027-01-01 (`src/pipeline/dev-pipeline.ts` on its main branch) and in
-`src/arms.ts` here. Nothing was run to confirm it.
+**Status: a plan with one unsolved problem. Nothing here is built and no model
+has been called.** What this page says about the pipeline was read by review
+agents in the nexus-agents source on its main branch on 2027-01-01, and in
+`src/arms.ts` and `src/ablation-runner.ts` here. Nothing was run to confirm it.
 
 ## Why these arms
 
@@ -16,81 +16,136 @@ is more than the floor:
 
 | Arm               | What runs                                                   | Question it answers                                   |
 | ----------------- | ----------------------------------------------------------- | ----------------------------------------------------- |
-| `single-shot`     | One implement call on the problem statement. Nothing else   | What does one agent do alone? The floor               |
+| `single-shot`     | One implement call on the task text. Nothing else           | What does one agent do alone? The floor               |
 | `worker-verifier` | The same call, then the QA review, with its revision rounds | What does a reviewer add to the floor?                |
 | `minus-decompose` | The whole pipeline with the plan handed over as one task    | Does splitting a plan into tasks help on these tasks? |
 
-`full` compared with `worker-verifier` is then the measure of research, plan and
-vote together.
+`full` compared with `worker-verifier` measures research, plan, vote and
+decompose together. Decompose is more than splitting: it is where a model
+chooses which files each task may write, and it is what lets several implement
+calls run side by side, each with its own review.
 
-## How the pipeline makes this possible
+## How the pipeline works, as read
 
 An arm here is a copy of the real stage set with some stages replaced by stubs
 that call no model. The pipeline calls, in order: `research(task)`,
 `plan(task, research, feedback)`, `vote(plan, research)`, `decompose(plan)`,
-then for each task `implement(task)` and `qaReview(task, implementation)`. A
-failed review puts its feedback on the task and calls `implement` again, up to
-`maxQaIterations` times. The security scan and the quality gate follow.
+then for each task `implement(task)` and `qaReview(task, implementation)`.
 
-## The arms
+- The task text the pipeline starts from is built by this harness from the
+  problem statement, with an instruction not to write tests. It is that text,
+  not the bare problem statement, that a stub would pass on.
+- `implement` reads only the task: its id, title, description, feedback, write
+  targets and a research score. In `full` it never sees the issue or the plan,
+  only what decompose wrote into the task.
+- A failed review puts its feedback on the task and `implement` runs again.
+  `implement` runs at most `maxQaIterations` times in all, three by default.
+- The reviewer is shown the task's title and the first 3000 characters of what
+  `implement` returned. It is not shown the task's description.
+- Decompose always gives a task the `coder` role, and nothing routes on the
+  role.
+- One task is not a fault: it is what the real decompose falls back to when it
+  cannot parse a model's answer. There is no length limit on a description.
+- A stubbed plan is reported by the record as stubbed. No stage refuses an empty
+  research context or a stubbed vote.
+
+## The unsolved problem: what a one-task arm may write
+
+`implement` refuses a task that does not name the paths it may write, and makes
+no call at all for a task that names none. The whole checkout is not accepted as
+a path. In the real pipeline a model picks those paths during decompose.
+
+So none of the three arms can be built from a fixed stub. Each needs an answer
+to "which paths may the one task write", and each answer changes what the arm
+measures:
+
+| Answer                                                            | Cost                                                                                         |
+| ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| A rule per task: every top-level entry of the checkout            | No model. The floor arm may write more widely than any task in `full` may                    |
+| A change in nexus-agents to accept the whole checkout as a target | A change to a safety limit of the pipeline, for a measurement. Needs its own review and vote |
+| One small model call that only names paths                        | The floor is no longer one call, and that call is a piece of decompose                       |
+| Use the real decompose and keep only the first task's paths       | Same objection, and it throws work away                                                      |
+
+The first is the proposal, because it adds no model and changes nothing
+upstream. Whether the implement stage's check accepts a directory as a path,
+and so whether this rule works at all, has not been read from the source. The scope each arm was given goes into the record, so a reader can see
+that the floor arm had the wider one. This is the owner's decision.
+
+## The arms, given an answer to that
 
 **`single-shot`.** Stubs: `research` (empty context, as `minus-research` does
 today), `plan`, `vote` (the stub of `minus-vote`), `decompose` and `qaReview`
-(the stub of `minus-qa`). The `plan` stub returns the problem statement
-unchanged and the `decompose` stub returns one task whose description is that
-text. The implement stage then sees the problem statement and nothing produced
-by a model.
+(the stub of `minus-qa`). The `plan` stub returns the task text unchanged. The
+`decompose` stub returns one task with a fixed id, a fixed title, the `coder`
+role, that text as its description and the write paths from the rule.
 
-**`worker-verifier`.** The same, with the real `qaReview`. The reviewer judges
-the work against the one task, which is the problem statement.
+**`worker-verifier`.** The same, with the real `qaReview`. Because the reviewer
+sees the title and not the description, a fixed title would leave it judging the
+work against nothing. The title has to carry the start of the task text, cut at
+a fixed length, and the note of that goes in the record. In `full` the reviewer
+sees a title a model wrote for a sub-task, so the two reviewers are not judging
+the same thing; this cannot be removed, only stated.
 
 **`minus-decompose`.** Stubs `decompose` only: one task whose description is the
 approved plan. Research, plan and vote are real.
 
-## What has to change
+## What has to change here
 
 - `StubbedStage` gains `plan` and `decompose`, and the record's list of stubbed
-  stages with it. An arm's record must name all of its stubs.
+  stages with it. An arm's record names all of its stubs.
+- The record gains the write scope the arm's task was given.
 - The stubs are fixed functions of their input. They take no setting and call
   nothing.
-- The one task needs an `assignedTo` role. Which role the real decompose stage
-  gives a coding task is not yet read from the source; the stub must use that
-  one, or the implement stage may route differently from the other arms and the
-  comparison is spoiled.
-- The record's task counts will read one task for these arms. That is true and
-  must not be read as a result.
+- The new arms stay behind the same acknowledgement as the old ones and stay out
+  of the package entry. Any table that shows them beside `full` prints each
+  arm's list of stubs.
 
-## What would make the comparison unfair, and the answer
+## Where the arms are not alike, and what is done about it
 
-- **A different prompt.** The implement stage wraps a task in its own prompt.
-  In the floor arm that wrapper is still there. So `single-shot` is "one call of
-  the pipeline's implement stage", not "the bare CLI". A bare-CLI arm is a
-  different measurement and is not proposed here.
-- **Time.** All arms get the same per-instance limit. A floor arm that finishes
-  early is not given more attempts.
-- **The scan and the gate** run in every arm, as now, so a patch is held to the
-  same bar whichever arm wrote it.
+- **The prompt.** The implement stage wraps a task in its own prompt. In the
+  floor arm that wrapper is still there. `single-shot` is "one call of the
+  pipeline's implement stage", not "the bare CLI". A bare-CLI arm is a different
+  measurement and is not proposed here.
+- **What the worker is told.** In the floor arm it gets the task text. In `full`
+  it gets a sub-task a model wrote and never the issue. That difference is the
+  thing being measured.
+- **Time.** The stage time limit applies to each stage call. `full` gets one
+  limit per task and may run several tasks side by side; a one-task arm gets one
+  limit for the whole job. The per-instance limit is the same for every arm.
+  Whether a one-task arm gets a longer stage limit is an open choice; either way
+  the record says which.
+- **One failure is the whole run.** An implement call that fails or times out
+  drops its task. With one task nothing is left, and the security scan and the
+  quality gate are skipped. The record already tells a run with no patch from
+  one with a patch.
+- **The scan and the gate.** The scan runs in every arm when implement did not
+  throw. The quality gate is off unless a batch turns it on, and a batch turns
+  it on for all arms or none. Review differs by arm; that is the point.
+- **Review rounds** reuse the same working copy in every arm, and
+  `worker-verifier` and `full` use the same `maxQaIterations`.
 - **The acceptance binding** is absent in every arm, as now.
-- **Review rounds.** `worker-verifier` and `full` use the same
-  `maxQaIterations`.
 - **A stubbed vote is not an approval** and a stubbed review is not a pass.
-  The existing rule stands: each record names its stubs, and the plan status of
-  a stubbed vote reads as stubbed.
+  Each record names its stubs, and the plan status of a stubbed vote reads as
+  stubbed.
+- **Untrusted text.** In the floor arm the task text, which comes from a public
+  issue, reaches the call that can write files with no model in between, and the
+  vote stub marks it approved inside the pipeline. No stage cleans task text in
+  any arm, so the trust level does not change, but nothing has looked at the
+  text either. The runs stay inside the machine the runbook describes.
 
-## What to check before building
+## Found on the way, about an arm that exists
 
-1. That the implement stage takes everything it is given from the task: if it
-   also reads research or the plan from somewhere the stubs do not reach, the
-   floor is not a floor.
-2. That an empty research context and an unvoted plan do not make a later stage
-   refuse to run. A review agent read this for `minus-research`; it has not been
-   run.
-3. The role question above.
-4. That the pipeline does not treat a one-task decomposition as a fault.
+`minus-research` stubs the research stage, but the pipeline still gives later
+stages what it recalls from earlier research and other stored context. On a
+machine that has run nexus-agents before, that arm is not free of research. A
+run in a fresh machine with an empty home has nothing to recall, which is how
+the runbook sets it up; the record does not yet prove it.
 
 ## Tests to write first
 
 - Each new stub returns the fixed value for any input and calls nothing.
+- The one task carries write paths that the implement stage's own check
+  accepts, for a checkout with one entry, many entries, and none.
 - `single-shot` and `worker-verifier` differ in exactly one stage.
 - Every arm's list of stubs matches the stages that are in fact replaced, for
   all seven arms, checked by comparing each stage with the real set.
@@ -103,3 +158,9 @@ costs seven runs. The pilot stays at two arms. Which arms the larger run carries
 is the owner's choice; the proposal is `full`, `worker-verifier` and
 `single-shot` first, since those three answer the main question, and the
 one-stage arms only if `full` beats `worker-verifier`.
+
+## Open choices for the owner
+
+1. What a one-task arm may write (the table above).
+2. Whether a one-task arm gets a longer stage time limit.
+3. Which arms the larger run carries.
