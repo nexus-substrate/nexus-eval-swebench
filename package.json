@@ -15,7 +15,8 @@
   "types": "dist/index.d.ts",
   "bin": {
     "nexus-eval-swebench": "dist/cli.js",
-    "nexus-eval-ablation": "dist/ablation-main.js"
+    "nexus-eval-ablation": "dist/ablation-main.js",
+    "nexus-eval-ablation-tasks": "dist/ablation-tasks-main.js"
   },
   "scripts": {
     "build": "tsc",
