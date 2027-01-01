@@ -155,7 +155,7 @@ describe('rebuildFromOutcomes', () => {
       ['an arm outside the batch', line('a__a-1', 'minus-vote', 'p')],
       ['an arm that is not an arm', good.replace('"arm":"full"', '"arm":"toString"')],
       ['a byte order mark', `\ufeff${good}`],
-      ['a carriage return', good.replace('\n', '\r\n')],
+      ['a carriage return', `${good.slice(0, -1)}\r\n`],
       ['a space after a colon', good.replace('"record":', '"record": ')],
       ['a repeated key', good.replace('"record":', '"prediction":{},"record":')],
       ['a repeated patch', good.replace('"model_patch":"p"', '"model_patch":"q","model_patch":"p"')],
