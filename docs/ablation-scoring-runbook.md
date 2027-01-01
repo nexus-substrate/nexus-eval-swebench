@@ -1,0 +1,235 @@
+# Scoring the pilot's patches: a draft runbook
+
+**Status: a draft that has never been carried out.** No scoring machine has been
+made, no image has been fetched, the evaluation tool has not been run by this
+project, and no patch has been scored. The tool's behaviour described here was
+read from its source at one commit and not tried. Several steps have no command
+of ours yet and are marked **not built**; until they are, this cannot be
+followed end to end. Read `docs/ablation-scoring-design.md` first: it gives the
+reasons, and this file only orders steps 3 to 7 of its plan.
+
+It takes over where `docs/ablation-vm-runbook.md` ends, after "Getting the
+results ready for scoring" has written `~/ablation/pilot-scoring/` on the laptop.
+
+## What is fixed
+
+- **The tool.** `SWE-rebench/SWE-bench-fork` at commit
+  `e4907b7a90eafaa1f0a6428fd04fe31cdd8b4284`. Everything below was read at that
+  commit. At another commit, read it again before trusting any line here.
+- **Three machines, one direction.** Results go from the agent machine to the
+  laptop and from the laptop to the scoring machine. Verdicts come back to the
+  laptop only. Nothing from scoring goes to the agent machine, ever.
+- **The scoring machine is treated as lost to the code it runs.** It runs a
+  task repository's tests with an agent's patch applied, as root in a
+  container, and whoever drives the container engine is root on the machine. It
+  holds no login, no key, no shared folder and nothing of the owner's, and no
+  agent session runs on it. A virtual machine is not a wall: code that escapes
+  it reaches the laptop, and through the laptop the agent machine's logins.
+- **The network is never open while a patch is on the machine.** Once a
+  predictions file or a run's directory is on the scoring machine, its network
+  stays closed until the machine has been reverted to the clean snapshot of S5.
+  Anything that needs the network again (an image, a changed digest) waits for
+  that revert.
+
+## Who does what
+
+The owner makes the scoring machine and closes its network from the laptop. No
+agent session does either, and none runs on the scoring machine.
+
+## S1. Make the scoring machine, on the laptop
+
+A second virtual machine, apart from the agent machine, on a network and bridge
+of its own, with Docker and Python 3.10 or later (the tool asks for 3.10). Of
+the pilot runbook, only the making of the machine applies: none of its sign-in
+steps do. No CLI sign-in, no `docker login`, no registry or dataset token, ever.
+Size its disk for the images: their sizes are not known yet. Its memory and
+disk are the only limit on a test besides time, since the tool sets none on a
+container.
+
+## S2. Install the tool at the pinned commit, in the machine
+
+Fetch the repository, check out the commit above and confirm `git rev-parse
+HEAD` prints it. Install it into a fresh Python environment.
+
+**Not built:** a lock file with hashes for the tool's dependencies. Without
+one, the install takes whatever versions the index serves that day, and the run
+is not repeatable. Write down `pip freeze` at the least.
+
+## S3. Make the rows file, on the laptop — not built
+
+The tool accepts a local `.json` or `.jsonl` file of rows as `--dataset_name`,
+and then loads nothing from the dataset. That file has to be made and checked
+by a command this repository does not have yet. It must:
+
+- hold exactly the picked tasks, each row compared with the pick on every field
+  but the image name;
+- refuse a row with no `install_config`: the tool then takes the row's settings
+  from tables of its own, some of which add a capability, and a check of the
+  row alone would not see them;
+- refuse a row that asks for any Linux capability (the tool passes
+  `install_config.docker_specs.run_args.cap_add` to the container);
+- refuse a row that names no image, since the tool would then pull an image it
+  names itself from the namespace, or build one if the namespace is empty;
+- refuse a row for which the tool would fetch a requirements or environment
+  file itself, since that fetch happens on the host and, with the network
+  closed, ends the whole call.
+
+Passing these does not make a row safe. Its commands run as root in the
+container, so a row is trusted as much as its image.
+
+## S4. Fetch the images, then record their digests — partly not built
+
+With the network still open and **no patch on the machine yet**, pull each
+row's image by the name in the row. Only the image names go to the machine in
+this step, not the rows file, and no container is started: pulling fetches an
+image and runs nothing from it. Record the digest each name resolved to,
+beside the name. Then rewrite the row's `image_name` in the rows file to the
+same repository at that digest, so every later run asks for exactly that image.
+
+**Not built:** the command that does the rewrite. **Not known:** whether the
+container engine's Python library accepts a name with a digest where the tool
+uses it. That is found out in S6, with the network closed, since trying it
+means running a row's commands; if it does not, this plan needs changing before
+anything is scored.
+
+A digest fixes which image runs, not who built it. The first digest is taken on
+trust from a tag.
+
+## S5. Close the network, then take the clean snapshot, on the laptop — not built
+
+Refuse the scoring machine's outbound traffic from the laptop that hosts it,
+where the machine cannot undo it: the internet, the local network and the
+laptop itself, name lookups and IPv6 included. Refuse, do not silently drop, or
+the tool waits. The tool gives a test container the engine's default network,
+so this is the only thing between a test and everything else.
+
+**No guard for this exists.** The guard in the pilot runbook does a different
+job (it leaves the internet open) and must not be adapted by loading an edited
+copy of its file: that file begins by deleting its own table, which is the
+agent machine's guard. A scoring guard needs a table name of its own and the
+scoring machine's own bridge. Until one is written and tried, stop here.
+
+A guard loaded by hand is gone after the laptop restarts. Check from inside the
+machine that an outbound connection is refused now, and again before every
+call in S6 and S7.
+
+Then shut the machine down and take a snapshot named `clean`: tool installed,
+images fetched, network closed, no rows file and no patch on it.
+
+## S6. Prove the setup on the reference fix
+
+Only now copy the rows file to the machine. From a new, empty working directory
+under a fixed path, `/srv/scoring/runs/<run id>`:
+
+```sh
+python -m swebench.harness.run_evaluation \
+  --dataset_name /srv/scoring/rows.jsonl \
+  --predictions_path gold \
+  --instance_ids <id> <id> <id> \
+  --run_id gold-<date>-1 \
+  --cache_level instance \
+  --max_workers 1 \
+  --timeout 1800
+```
+
+Why each setting, as read in the source:
+
+- `--instance_ids` always. `gold` without ids scores every row of the file.
+- `--run_id` never used before. A task with a report under the same run id is
+  skipped, not run again.
+- `--namespace` is left alone. Its value is not used for a row that names its
+  image; never pass an empty one, since the tool then builds images.
+- `--cache_level instance`: the default level may delete an image after use.
+- `--timeout` is whole seconds, 1800 by default, and is the only limit the tool
+  sets on a test.
+- The summary is written to the working directory whatever `--report_dir`
+  says, so the working directory is the run's directory.
+
+**Not built:** a command that reads this run. Its summary is
+`gold.<run id>.json` in the working directory; read its `resolved_ids` by hand,
+as text, after bringing it out as in S8.
+
+A task whose reference fix is not resolved here cannot score any patch. Report
+it as unusable, with the count, and leave it out of every arm. So is a task
+whose image is missing or whose tests need the network: the network is not
+opened for it. **No agent patch is scored until this step has passed for the
+tasks that remain.**
+
+## S7. Score one arm at a time
+
+Copy one arm's `predictions-<arm>.jsonl` from `~/ablation/pilot-scoring/` to the
+machine. The patches in it are hostile text; score-prep checked the file's
+shape, not its patches. For each arm, from its own new working directory:
+
+```sh
+python -m swebench.harness.run_evaluation \
+  --dataset_name /srv/scoring/rows.jsonl \
+  --predictions_path /srv/scoring/predictions-<arm>.jsonl \
+  --instance_ids <the ids in that file that passed S6> \
+  --run_id <arm>-<date>-1 \
+  --cache_level instance --max_workers 1 --timeout 1800
+```
+
+An id in `--instance_ids` that is not in the rows file ends the call, and so
+does a prediction whose id is not in the rows file. An id with no prediction is
+only warned about and is not run: check the ids against the file yourself. An arm whose predictions file is
+empty has nothing to score: skip it.
+
+After each arm: bring its run out (S8), then `virsh destroy` the machine and
+revert it to `clean` before the next arm's file goes in, and copy the rows file
+in again. A patch that gained root while one arm was scored could otherwise
+change the images, the tool or the rows file under the next arm, and could make
+any check run inside the machine say what it liked.
+
+If an image's digest has changed since S4, stop: revert to `clean`, and only
+then open the network, fetch, close it, take a new `clean` and do S6 again.
+
+## S8. Bring the run out and read it, on the laptop
+
+Bring each run's working directory out as plain files, and treat it as text
+written on a machine that ran hostile code: do not `cd` into it before the
+check below has passed, open its files as text, and run nothing from it. This
+is the pilot runbook's step 8 with the scoring machine's paths, and it is as
+untried as the rest:
+
+```sh
+dest=$(mktemp -d ~/ablation/scoring-run.XXXXXX)
+ssh -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -i ~/.ssh/scoring admin@<scoring machine> \
+  'cd /srv/scoring/runs/<run id> && sudo find . -xdev -type f -size -50M -print0 | sudo tar --null --no-recursion -T - -cf -' \
+  | head -c 500M | tar -xf - -C "$dest" --no-same-owner --no-same-permissions --no-overwrite-dir
+find "$dest" -type f -exec chmod 0600 {} +
+find "$dest" \( ! -type f ! -type d \) -o -name '.*' -o -links +1 -type f   # must print nothing
+```
+
+A file of 50 MB or more is left behind by this, and the whole copy stops at
+500 MB. The reader needs the run's summary, each task's `report.json` and, for
+a task with no report, its `run_instance.log`: a task that lost one of those
+reads as an error, and a run that lost its summary cannot be read at all. Then, per arm, with `--run-dir "$dest"`:
+
+```sh
+node ~/nexus-eval-swebench/dist/ablation-score-read-main.js \
+  --run-dir "$dest" --run-id <arm>-<date>-1 --arm <arm> \
+  --runs ~/ablation/pilot-scoring/runs.jsonl --timeout 1800 \
+  --out ~/ablation/pilot-verdicts-<arm>
+```
+
+Give `--timeout` the same number the run was given. This command has been run
+on made-up files only. It writes a verdict for each submitted patch and nothing
+for a run that was never submitted.
+
+A task that was dropped at S6 but is marked `to_score` in `runs.jsonl` was not
+given to the tool, so it has no files: the reader gives it `error` with a
+fault and exits 3. Nothing writes `unusable_task` yet; note those tasks by hand.
+
+When the last arm is out, revert the scoring machine to `clean` once more.
+
+## What this does not give you
+
+- **A table.** Nothing joins the verdicts to the runs that were not submitted
+  (`empty_patch`, `refused`, `unscored`, `not_run`), drops unusable tasks and
+  tasks refused in any arm from every arm, or compares arms. Not built.
+- **Proof that a resolved verdict is true.** Grading reads test output that the
+  patch's own code can write. A patch that forges passing output cannot be
+  told from one that passes.
+- **Limits on a test's memory, processes or disk.** Only time is limited.
+- **Anything about the arms.** Three tasks cannot separate them.
