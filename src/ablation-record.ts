@@ -21,7 +21,8 @@
 
 import type { DevPipelineResult } from 'nexus-agents';
 
-import type { Arm, ArmId, StubbedStage } from './arms.js';
+import { anyStubbedStagesOf } from './arms.js';
+import type { AnyArmId, OneTaskStubbedStage } from './arms.js';
 import type { SweBenchPrediction } from './types.js';
 
 /** A value the harness could not measure. Never read it as zero. */
@@ -90,11 +91,23 @@ export type Isolation = (typeof ISOLATIONS)[number];
 
 export type TaskCounts = Readonly<Record<DevPipelineResult['tasks'][number]['status'], number>>;
 
+/** How many paths a one-task arm's task was given to write, and how many top-level names were left out. */
+export interface WriteScope {
+  readonly paths: number;
+  readonly leftOut: number;
+}
+
 export interface AblationRecord {
   readonly instanceId: string;
-  readonly arm: ArmId;
+  readonly arm: AnyArmId;
   /** Stages replaced by a stub in this arm. A stubbed stage did not run. */
-  readonly stubbed: readonly StubbedStage[];
+  readonly stubbed: readonly OneTaskStubbedStage[];
+  /**
+   * The write scope a one-task arm was given. Unmeasured for an arm whose tasks
+   * get their paths from the pipeline's own decompose stage, and in a record
+   * written before this field existed, where it is absent.
+   */
+  readonly writeScope: WriteScope | Unmeasured;
   /** True when the checkout or the pipeline threw and there is no result. */
   readonly pipelineThrew: boolean;
   /** Where it threw. A category only; the error text is never kept. */
@@ -164,8 +177,10 @@ export interface AblationOutcome {
 
 interface RunIdentity {
   readonly instanceId: string;
-  readonly arm: Pick<Arm, 'id' | 'stubbed'>;
+  readonly arm: { readonly id: AnyArmId; readonly stubbed: readonly OneTaskStubbedStage[] };
   readonly durationMs: number;
+  /** Set by the side that gave a one-task arm its paths. Left out, the record says unmeasured. */
+  readonly writeScope?: WriteScope;
 }
 
 export interface RecordInput extends RunIdentity {
@@ -173,7 +188,7 @@ export interface RecordInput extends RunIdentity {
 }
 
 /** The name a prediction carries, so one predictions file per arm is traceable. */
-export function armModelName(arm: ArmId): string {
+export function armModelName(arm: AnyArmId): string {
   return `nexus-agents+${arm}`;
 }
 
@@ -203,12 +218,41 @@ function patchOf(result: DevPipelineResult): {
   return { status: 'changes', diff: changes.diff, bytes };
 }
 
+/**
+ * What a record may say of the plan, given what was reported and whether the
+ * arm stubbed the vote.
+ *
+ * With the vote stubbed nothing was approved: a reported approval is the
+ * stub's, and is recorded as stubbed. An empty plan is the planner's own
+ * report and stands. A rejection or a missing quorum cannot come from a stub
+ * that always approves, so it is not taken. Without a stubbed vote, nothing
+ * may claim the vote was stubbed.
+ */
+export function planStatusUnderArm(reported: PlanStatus, voteStubbed: boolean): PlanStatus {
+  if (!voteStubbed) return reported === 'stubbed' ? UNMEASURED : reported;
+  if (reported === 'approved' || reported === 'stubbed') return 'stubbed';
+  return reported === 'empty' ? 'empty' : UNMEASURED;
+}
+
 function planStatusOf(result: DevPipelineResult, voteStubbed: boolean): PlanStatus {
-  if (result.planStatus !== undefined) return result.planStatus;
+  if (result.planStatus !== undefined) return planStatusUnderArm(result.planStatus, voteStubbed);
   if (voteStubbed) return 'stubbed';
   // No vote round or no plan: the run stopped early or resumed a stored plan.
   if (result.voteIterations < 1 || result.plan === '') return UNMEASURED;
   return 'approved';
+}
+
+/** A write scope as two counts and nothing else. Throws for anything that is not one: that is a bug in the caller. */
+export function checkedWriteScope(scope: WriteScope | undefined): WriteScope | Unmeasured {
+  if (scope === undefined) return UNMEASURED;
+  const count = (name: 'paths' | 'leftOut'): number => {
+    const value: unknown = Object.hasOwn(scope, name) ? scope[name] : undefined;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error('a write scope is two counts');
+    }
+    return value;
+  };
+  return { paths: count('paths'), leftOut: count('leftOut') };
 }
 
 function countTasks(tasks: DevPipelineResult['tasks']): TaskCounts {
@@ -223,7 +267,7 @@ function countTasks(tasks: DevPipelineResult['tasks']): TaskCounts {
   return counts;
 }
 
-function prediction(instanceId: string, arm: ArmId, patch: string): SweBenchPrediction {
+function prediction(instanceId: string, arm: AnyArmId, patch: string): SweBenchPrediction {
   return {
     instance_id: instanceId,
     model_name_or_path: armModelName(arm),
@@ -235,13 +279,15 @@ export function buildAblationOutcome(input: RecordInput): AblationOutcome {
   const { instanceId, arm, result, durationMs } = input;
   assertInstanceId(instanceId);
   const patch = patchOf(result);
-  const stubbed = [...arm.stubbed];
+  // From the arm's name, not from the list passed beside it: the two cannot then disagree.
+  const stubbed = [...anyStubbedStagesOf(arm.id)];
   const tampered = patch.status === 'tampered';
   const securityRan = result.securityRan ?? UNMEASURED;
   const record: AblationRecord = {
     instanceId,
     arm: arm.id,
     stubbed,
+    writeScope: checkedWriteScope(input.writeScope),
     pipelineThrew: false,
     errorStage: 'none',
     checkoutRemoved: UNMEASURED,
@@ -287,7 +333,8 @@ export function buildErroredOutcome(
   const record: AblationRecord = {
     instanceId,
     arm: arm.id,
-    stubbed: [...arm.stubbed],
+    stubbed: [...anyStubbedStagesOf(arm.id)],
+    writeScope: checkedWriteScope(input.writeScope),
     pipelineThrew: true,
     errorStage: input.stage ?? 'pipeline',
     checkoutRemoved: UNMEASURED,

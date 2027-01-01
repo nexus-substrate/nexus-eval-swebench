@@ -15,10 +15,13 @@ import {
   ONE_TASK_ID,
   TASK_TITLE_CHARS,
   TooManyWritePathsError,
+  anyStubbedStagesOf,
   buildOneTaskArm,
+  isAnyArmId,
   isArmId,
   isOneTaskArmId,
   oneTaskStubbedStagesOf,
+  stubbedStagesOf,
   writePathsOf,
 } from './arms.js';
 import type { OneTaskArmId } from './arms.js';
@@ -86,6 +89,31 @@ describe('one-task arm ids', () => {
       'decompose',
       'qaReview',
     ]);
+  });
+});
+
+describe('arms of either kind', () => {
+  it('knows every arm of both kinds and nothing else', () => {
+    for (const id of [...ARM_IDS, ...ONE_TASK_ARM_IDS]) expect(isAnyArmId(id), id).toBe(true);
+    for (const id of ['', 'nope', 'constructor', '__proto__', 'toString'])
+      expect(isAnyArmId(id), id).toBe(false);
+  });
+
+  it('refuses to look up the stubs of a name that is not an arm', () => {
+    for (const id of ['constructor', '__proto__', 'toString', 'hasOwnProperty', '', 'nope']) {
+      expect(() => anyStubbedStagesOf(id as 'full'), id).toThrow();
+      expect(() => stubbedStagesOf(id as 'full'), id).toThrow();
+      expect(() => oneTaskStubbedStagesOf(id as 'single-shot'), id).toThrow();
+    }
+    expect(() => stubbedStagesOf('single-shot' as 'full')).toThrow();
+    expect(() => oneTaskStubbedStagesOf('full' as 'single-shot')).toThrow();
+  });
+
+  it('gives the stubs of an arm of either kind', () => {
+    expect(anyStubbedStagesOf('full')).toEqual([]);
+    expect(anyStubbedStagesOf('minus-qa')).toEqual(['qaReview']);
+    expect(anyStubbedStagesOf('single-shot')).toEqual(oneTaskStubbedStagesOf('single-shot'));
+    expect(anyStubbedStagesOf('minus-decompose')).toEqual(['decompose']);
   });
 });
 
