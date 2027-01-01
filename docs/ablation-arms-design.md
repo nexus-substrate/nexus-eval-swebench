@@ -1,7 +1,7 @@
 # Three more ablation arms: a design note
 
-**Status: a plan with one unsolved problem. Nothing here is built and no model
-has been called.** What this page says about the pipeline was read by review
+**Status: a plan, with its open choices answered on 2027-01-01 (see the end).
+Nothing here is built and no model has been called.** What this page says about the pipeline was read by review
 agents in the nexus-agents source on its main branch on 2027-01-01, and in
 `src/arms.ts` and `src/ablation-runner.ts` here. Nothing was run to confirm it.
 
@@ -77,7 +77,8 @@ It does not ask whether the path is a file or a directory, so the name of a
 top-level directory passes and the rule can be built. A top-level entry whose
 name holds one of those characters would make the stage refuse the task; the
 stub has to leave such an entry out and the record has to say it did. The scope each arm was given goes into the record, so a reader can see
-that the floor arm had the wider one. This is the owner's decision.
+that the floor arm had the wider one. The owner agreed to the first on
+2027-01-01.
 
 ## The arms, given an answer to that
 
@@ -120,8 +121,10 @@ approved plan. Research, plan and vote are real.
 - **Time.** The stage time limit applies to each stage call. `full` gets one
   limit per task and may run several tasks side by side; a one-task arm gets one
   limit for the whole job. The per-instance limit is the same for every arm.
-  Whether a one-task arm gets a longer stage limit is an open choice; either way
-  the record says which.
+  The agent's default, which the owner has not ruled on: a one-task arm's
+  stage limit is set to the per-instance limit, so the one call is bounded by
+  the same clock as a whole `full` run and not by the limit `full` gives each of
+  its several tasks. The record says which limit a run had.
 - **One failure is the whole run.** An implement call that fails or times out
   drops its task. With one task nothing is left, and the security scan and the
   quality gate are skipped. The record already tells a run with no patch from
@@ -164,13 +167,23 @@ the runbook sets it up; the record does not yet prove it.
 ## Cost
 
 Each arm added multiplies the model calls of a batch. With seven arms a task
-costs seven runs. The pilot stays at two arms. Which arms the larger run carries
-is the owner's choice; the proposal is `full`, `worker-verifier` and
-`single-shot` first, since those three answer the main question, and the
-one-stage arms only if `full` beats `worker-verifier`.
+costs seven runs. The pilot stays at two arms. The larger run carries `full`,
+`worker-verifier` and `single-shot` first, since those three answer the main
+question, and the one-stage arms only if `full` beats `worker-verifier`. The
+owner agreed to this on 2027-01-01. How many tasks it carries is not decided;
+the agent is to tell the owner the sizes before that run starts.
 
-## Open choices for the owner
+## The owner's answers, 2027-01-01
 
-1. What a one-task arm may write (the table above).
-2. Whether a one-task arm gets a longer stage time limit.
-3. Which arms the larger run carries.
+Asked for three decisions, each with the agent's recommendation where it had
+one, the owner wrote "I agree with your recommendation".
+
+1. **What a one-task arm may write:** every top-level entry of the checkout
+   whose name the path check accepts. Agreed.
+2. **Which arms the larger run carries:** `full`, `worker-verifier` and
+   `single-shot` first; the one-stage arms only if `full` beats
+   `worker-verifier`. Agreed.
+3. **Whether a one-task arm gets a longer stage time limit:** the agent had
+   given no recommendation, so the owner's answer does not settle this one. The
+   agent's default is in "Where the arms are not alike" above and is his to
+   overrule.
