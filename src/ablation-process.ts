@@ -2,50 +2,109 @@
  * The parent side of one ablation run: clones the instance, starts one child
  * process in the checkout, and reads back the outcome.
  *
- * The child works on untrusted input, so what it prints is untrusted too. The
- * parent checks it, and sets the identity fields and the fields only the
- * parent can know by itself.
+ * What the child can reach. The child runs agents on an untrusted repository.
+ * It gets a fresh empty home directory unless the caller names one, only the
+ * environment names the caller lists, and never a name that carries push
+ * access or changes how programs load. The runner will not start at all
+ * unless the caller states how the process is isolated, and that statement is
+ * written into every record. Isolation itself (a container, a dedicated user)
+ * is the caller's to provide: a process of the same user can read that user's
+ * files whatever its environment says.
+ *
+ * What is not verified. The coding CLIs run with the checkout as their working
+ * directory and may load settings from it. An instance whose repository
+ * carries such settings is refused and recorded. Whether that list is
+ * complete for every CLI has not been tested against the CLIs.
+ *
+ * What the child returns is untrusted. The parent rebuilds the record field by
+ * field and sets identity, timing and verdict by itself.
  *
  * Nothing here calls a model. The child's entry script is passed in.
  */
 
 import { spawn } from 'node:child_process';
-import { mkdir, rm } from 'node:fs/promises';
+import { createWriteStream, existsSync } from 'node:fs';
+import { lstat, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 
 import type { ChildJob } from './ablation-child.js';
-import type { ClonedInstance, StageSettings } from './ablation-checkout.js';
+import {
+  type CloneInstance,
+  type ClonedInstance,
+  type StageSettings,
+  absolutePath,
+} from './ablation-checkout.js';
 import {
   type AblationOutcome,
   type AblationRecord,
+  ERROR_STAGES,
+  ISOLATIONS,
+  type Isolation,
   MAX_PATCH_BYTES,
+  type PatchStatus,
+  type PlanStatus,
+  type TaskCounts,
   UNMEASURED,
+  type Unmeasured,
   armModelName,
   assertInstanceId,
   buildErroredOutcome,
 } from './ablation-record.js';
-import type { InstanceCheckout, RunOptions } from './ablation-runner.js';
+import type { RunOptions } from './ablation-runner.js';
 import { type ArmId, stubbedStagesOf } from './arms.js';
 import type { SweBenchInstance } from './types.js';
 
-/** Environment names the child may inherit when the caller lists nothing. */
-export const DEFAULT_PASS_ENV = ['PATH', 'HOME', 'LANG', 'HTTPS_PROXY', 'NO_PROXY', 'SSL_CERT_FILE'] as const;
+/** The child writes its outcome to the file this variable names. */
+export const OUTCOME_FILE_ENV = 'ABLATION_OUTCOME_FILE';
+
+/** Environment names the child inherits when the caller lists nothing. No login reaches it. */
+export const DEFAULT_PASS_ENV = ['PATH', 'LANG', 'HTTPS_PROXY', 'NO_PROXY', 'SSL_CERT_FILE'] as const;
+
+/** Names that carry push access or change how programs load. Never passed. */
+const REFUSED_ENV =
+  /^(HOME|GH_TOKEN|GITHUB_TOKEN|SSH_AUTH_SOCK|NPM_TOKEN|NODE_OPTIONS|NODE_PATH|GIT_.*|LD_.*|NEXUS_.*)$/;
+
+/** Settings directories and files from which a coding CLI may run code or start servers. */
+const AGENT_SETTINGS = ['.claude', '.mcp.json', '.codex', '.gemini', '.agy', '.cursor', '.vscode'];
+/** Instruction files a coding CLI may read as guidance. Recorded, not refused. */
+const AGENT_INSTRUCTIONS = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md'];
 
 const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
-const MAX_OUTPUT_BYTES = 4 * MAX_PATCH_BYTES;
+const MAX_OUTCOME_BYTES = 2 * MAX_PATCH_BYTES;
+const MAX_LOG_BYTES = 1024 * 1024;
+
+/** The harness itself failed. This is not a result for the instance, so there is no outcome. */
+export class HarnessFaultError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HarnessFaultError';
+  }
+}
 
 export interface ProcessConfig {
-  /** Clones one instance. `createClone` in a real run. */
-  readonly clone: (checkout: InstanceCheckout) => Promise<ClonedInstance>;
+  /** Directory that holds one private directory per run. */
+  readonly workRoot: string;
+  /** Clones one instance into a directory it is given. `createClone` in a real run. */
+  readonly clone: CloneInstance;
   /** Path of the script the child runs with this Node binary. */
   readonly childEntry: string;
   /**
+   * How the child is kept away from the operator's logins and push access.
+   * Required: the runner does not start without it. It is recorded, not checked.
+   */
+  readonly isolation: Isolation;
+  /**
    * Names of environment variables the child inherits. Everything else is
-   * dropped. Model credentials and logins reach the child only through here.
+   * dropped. Names that carry push access or change program loading are refused.
    */
   readonly passEnv?: readonly string[];
+  /** Home directory for the child. Defaults to a fresh empty directory that is removed afterwards. */
+  readonly home?: string;
   /** Limit for the whole child run, in milliseconds. Defaults to one hour. */
   readonly timeoutMs?: number;
   readonly stageSettings?: StageSettings;
+  /** Directory for the child's error output, one capped file per run. Not kept when absent. */
+  readonly logDir?: string;
   /** Clock in milliseconds. Defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -54,75 +113,139 @@ export interface ProcessRunInput {
   readonly instance: SweBenchInstance;
   readonly arm: ArmId;
   readonly options?: Omit<RunOptions, 'signal'>;
+  /** Stops the child and rejects. A cancelled run is not a result for the instance. */
+  readonly signal?: AbortSignal;
 }
 
-/**
- * The child's environment: the listed names, then the settings that keep the
- * pipeline's data and temp files out of the checkout and out of the harness.
- * A `NEXUS_` name cannot be passed through, so the settings here always hold.
- */
-export function childEnv(directory: string, passEnv: readonly string[]): NodeJS.ProcessEnv {
+/** The directories of one run, all inside one private directory. */
+interface RunDirs {
+  readonly root: string;
+  readonly data: string;
+  readonly tmp: string;
+  readonly home: string;
+  readonly outcomeFile: string;
+}
+
+/** The child's environment: the listed names, then the settings the harness owns. */
+export function childEnv(dirs: Omit<RunDirs, 'root'>, passEnv: readonly string[]): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const name of passEnv) {
+    if (REFUSED_ENV.test(name)) throw new Error(`environment name ${name} may not be passed to a run`);
     const value = process.env[name];
-    if (value !== undefined && !name.startsWith('NEXUS_')) env[name] = value;
+    if (value !== undefined) env[name] = name === 'PATH' ? absolutePath(value) : value;
   }
   return {
     ...env,
-    NEXUS_DATA_DIR: `${directory}-data`,
-    NEXUS_TMPDIR: `${directory}-tmp`,
-    NEXUS_GITIGNORE_AUTO: '0',
-    NEXUS_REPO_PREFERRED: '0',
+    HOME: dirs.home,
+    NEXUS_DATA_DIR: dirs.data,
+    // The pipeline's scratch checkout goes here. It must not be inside the instance's checkout.
+    NEXUS_TMPDIR: dirs.tmp,
+    [OUTCOME_FILE_ENV]: dirs.outcomeFile,
   };
 }
 
-interface ChildResult {
-  readonly stdout: string;
-  readonly ok: boolean;
+/** Process groups of children still running, stopped if the parent is told to stop. */
+const active = new Set<number>();
+
+function killGroup(pid: number | undefined): void {
+  if (pid === undefined) return;
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    // The group is already gone.
+  }
 }
 
-/** Runs the child in its own process group, so that a timeout stops everything it started. */
-function runChild(
-  entry: string,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  job: ChildJob,
-  timeoutMs: number,
-): Promise<ChildResult> {
+function onParentSignal(signal: NodeJS.Signals): void {
+  for (const pid of active) killGroup(pid);
+  process.off('SIGINT', onParentSignal);
+  process.off('SIGTERM', onParentSignal);
+  process.kill(process.pid, signal);
+}
+
+function onParentExit(): void {
+  for (const pid of active) killGroup(pid);
+}
+
+function track(pid: number): void {
+  if (active.size === 0) {
+    process.on('SIGINT', onParentSignal);
+    process.on('SIGTERM', onParentSignal);
+    process.on('exit', onParentExit);
+  }
+  active.add(pid);
+}
+
+function untrack(pid: number): void {
+  active.delete(pid);
+  if (active.size === 0) {
+    process.off('SIGINT', onParentSignal);
+    process.off('SIGTERM', onParentSignal);
+    process.off('exit', onParentExit);
+  }
+}
+
+type ChildEnd = 'exited' | 'failed' | 'timeout' | 'aborted';
+
+interface ChildRun {
+  readonly entry: string;
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly job: ChildJob;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal | undefined;
+  readonly logFile: string | undefined;
+}
+
+/**
+ * Runs the child in its own process group. The whole group is stopped when the
+ * child ends, at the time limit, on abort, and when the parent is stopped.
+ */
+function runChild(run: ChildRun): Promise<ChildEnd> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [entry], {
-      cwd,
-      env,
+    const child = spawn(process.execPath, [run.entry], {
+      cwd: run.cwd,
+      env: run.env,
       detached: true,
-      stdio: ['pipe', 'pipe', 'ignore'],
+      stdio: ['pipe', 'ignore', run.logFile === undefined ? 'ignore' : 'pipe'],
     });
-    let stdout = '';
-    let failed = false;
-    const stop = (): void => {
-      failed = true;
-      if (child.pid === undefined) return;
-      try {
-        process.kill(-child.pid, 'SIGKILL');
-      } catch {
-        // The group is already gone.
-      }
+    const pid = child.pid;
+    if (pid !== undefined) track(pid);
+    let end: ChildEnd | undefined;
+    const stop = (reason: ChildEnd): void => {
+      end ??= reason;
+      killGroup(pid);
     };
-    const timer = setTimeout(stop, timeoutMs);
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      stdout += chunk;
-      if (stdout.length > MAX_OUTPUT_BYTES) stop();
-    });
-    child.on('error', () => {
+    const timer = setTimeout(() => stop('timeout'), run.timeoutMs);
+    const onAbort = (): void => stop('aborted');
+    if (run.signal?.aborted === true) onAbort();
+    else run.signal?.addEventListener('abort', onAbort, { once: true });
+
+    if (run.logFile !== undefined && child.stderr !== null) {
+      const log = createWriteStream(run.logFile, { flags: 'wx' });
+      let written = 0;
+      log.on('error', () => undefined);
+      child.stderr.on('data', (chunk: Buffer) => {
+        if (written >= MAX_LOG_BYTES) return;
+        const part = chunk.subarray(0, MAX_LOG_BYTES - written);
+        written += part.length;
+        log.write(part);
+      });
+      child.stderr.on('end', () => log.end());
+    }
+
+    const finish = (result: ChildEnd): void => {
       clearTimeout(timer);
-      resolve({ stdout: '', ok: false });
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ stdout, ok: !failed && code === 0 });
-    });
-    child.stdin.on('error', () => undefined);
-    child.stdin.end(JSON.stringify(job));
+      run.signal?.removeEventListener('abort', onAbort);
+      // Anything the child started and left behind is stopped with it.
+      killGroup(pid);
+      if (pid !== undefined) untrack(pid);
+      resolve(end ?? result);
+    };
+    child.on('error', () => finish('failed'));
+    child.on('close', (code) => finish(code === 0 ? 'exited' : 'failed'));
+    child.stdin?.on('error', () => undefined);
+    child.stdin?.end(JSON.stringify(run.job));
   });
 }
 
@@ -130,61 +253,176 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function oneOf<T extends string>(value: unknown, allowed: readonly T[]): T | undefined {
+  return typeof value === 'string' && (allowed as readonly string[]).includes(value)
+    ? (value as T)
+    : undefined;
+}
+
+function count(value: unknown): number | Unmeasured {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : UNMEASURED;
+}
+
+function flag(value: unknown): boolean | Unmeasured {
+  return typeof value === 'boolean' ? value : UNMEASURED;
+}
+
+const PATCH_STATUSES: readonly PatchStatus[] = [
+  'changes',
+  'no_changes',
+  'tampered',
+  'oversize',
+  'base_mismatch',
+  'none',
+  'error',
+];
+const PLAN_STATUSES: readonly PlanStatus[] = [
+  'approved',
+  'stubbed',
+  'empty',
+  'no_quorum',
+  'unapproved',
+  UNMEASURED,
+];
+const TASK_KEYS = ['pending', 'in_progress', 'review', 'done', 'rejected'] as const;
+
+function taskCounts(value: unknown): TaskCounts | Unmeasured {
+  if (!isRecord(value)) return UNMEASURED;
+  const counts = { pending: 0, in_progress: 0, review: 0, done: 0, rejected: 0 };
+  for (const key of TASK_KEYS) {
+    const n = count(value[key]);
+    if (n === UNMEASURED) return UNMEASURED;
+    counts[key] = n;
+  }
+  return counts;
+}
+
+export interface ReadContext {
+  readonly instanceId: string;
+  readonly arm: ArmId;
+  readonly baseCommit: string;
+  readonly durationMs: number;
+}
+
 /**
- * Accepts the child's output only if it is one outcome for this instance and
- * arm with a patch within the size limit. The identity fields, the stub list
- * and the SWE-bench verdict are then set here, whatever the child printed.
+ * Rebuilds an outcome from what the child wrote. Returns nothing unless the
+ * text is one outcome for this instance and arm whose patch, status, size and
+ * base commit agree with each other. Every field is read by name and checked;
+ * anything else the child wrote is dropped. Identity, stub list, timing and
+ * the SWE-bench verdict are set here.
  */
-export function readOutcome(stdout: string, instanceId: string, arm: ArmId): AblationOutcome | undefined {
+export function readOutcome(text: string, context: ReadContext): AblationOutcome | undefined {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(stdout);
+    parsed = JSON.parse(text);
   } catch {
     return undefined;
   }
   if (!isRecord(parsed) || !isRecord(parsed['prediction']) || !isRecord(parsed['record'])) return undefined;
   const patch = parsed['prediction']['model_patch'];
-  const record = parsed['record'];
-  if (typeof patch !== 'string' || Buffer.byteLength(patch, 'utf8') > MAX_PATCH_BYTES) return undefined;
-  if (record['instanceId'] !== instanceId || record['arm'] !== arm) return undefined;
-  if (typeof record['patchStatus'] !== 'string' || typeof record['durationMs'] !== 'number') return undefined;
-  // A patch may only come with the status that says there is one.
-  if (patch !== '' && record['patchStatus'] !== 'changes') return undefined;
+  const r = parsed['record'];
+  if (typeof patch !== 'string') return undefined;
+  const bytes = Buffer.byteLength(patch, 'utf8');
+  if (bytes > MAX_PATCH_BYTES) return undefined;
+  if (r['instanceId'] !== context.instanceId || r['arm'] !== context.arm) return undefined;
+
+  const patchStatus = oneOf(r['patchStatus'], PATCH_STATUSES);
+  const errorStage = oneOf(r['errorStage'], ERROR_STAGES);
+  if (patchStatus === undefined || errorStage === undefined || typeof r['pipelineThrew'] !== 'boolean') {
+    return undefined;
+  }
+  // A patch comes only with the status that says there is one, and against this instance's base commit.
+  if ((patch !== '') !== (patchStatus === 'changes')) return undefined;
+  if (patchStatus === 'changes' && r['baseSha'] !== context.baseCommit) return undefined;
+  if (r['pipelineThrew'] !== (errorStage !== 'none')) return undefined;
+
+  const securityRan = flag(r['securityRan']);
+  const record: AblationRecord = {
+    instanceId: context.instanceId,
+    arm: context.arm,
+    stubbed: stubbedStagesOf(context.arm),
+    pipelineThrew: r['pipelineThrew'],
+    errorStage,
+    checkoutRemoved: UNMEASURED,
+    isolation: UNMEASURED,
+    agentFiles: UNMEASURED,
+    pipelineSelfReportedCompleted: flag(r['pipelineSelfReportedCompleted']),
+    planStatus: oneOf(r['planStatus'], PLAN_STATUSES) ?? UNMEASURED,
+    voteIterations: count(r['voteIterations']),
+    qaIterations: count(r['qaIterations']),
+    taskCounts: taskCounts(r['taskCounts']),
+    securityRan,
+    ...(securityRan === true && typeof r['securityPassed'] === 'boolean'
+      ? { securityPassed: r['securityPassed'] }
+      : {}),
+    acceptanceBinding: r['acceptanceBinding'] === 'host-owned' ? 'host-owned' : UNMEASURED,
+    patchStatus,
+    patchBytes:
+      patchStatus === 'oversize'
+        ? count(r['patchBytes']) === UNMEASURED
+          ? 0
+          : (r['patchBytes'] as number)
+        : bytes,
+    baseSha:
+      typeof r['baseSha'] === 'string' && /^[0-9a-f]{40}$/.test(r['baseSha']) ? r['baseSha'] : UNMEASURED,
+    isolationMode: oneOf(r['isolationMode'], ['os-sandbox', 'best-effort'] as const) ?? UNMEASURED,
+    dependencies: oneOf(r['dependencies'], ['none', 'installed', 'failed'] as const) ?? UNMEASURED,
+    warningCount: count(r['warningCount']) === UNMEASURED ? 0 : (r['warningCount'] as number),
+    modelCalls: UNMEASURED,
+    tokens: UNMEASURED,
+    resolved: UNMEASURED,
+    durationMs: context.durationMs,
+  };
   return {
-    prediction: { instance_id: instanceId, model_name_or_path: armModelName(arm), model_patch: patch },
-    record: {
-      ...(record as unknown as AblationRecord),
-      instanceId,
-      arm,
-      stubbed: stubbedStagesOf(arm),
-      modelCalls: UNMEASURED,
-      tokens: UNMEASURED,
-      resolved: UNMEASURED,
+    prediction: {
+      instance_id: context.instanceId,
+      model_name_or_path: armModelName(context.arm),
+      model_patch: patch,
     },
+    record,
   };
 }
 
-async function removeAll(paths: readonly string[], cloned: ClonedInstance): Promise<boolean> {
-  const results = await Promise.allSettled([
-    cloned.dispose(),
-    ...paths.map((path) => rm(path, { recursive: true, force: true })),
-  ]);
-  return results.every((result) => result.status === 'fulfilled');
+/** Reads the outcome file only if it is a regular file of a sane size. */
+async function readOutcomeFile(path: string): Promise<string | undefined> {
+  try {
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.size > MAX_OUTCOME_BYTES) return undefined;
+    return await readFile(path, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+/** Agent settings and instruction files at the top of a checkout. */
+export function findAgentFiles(directory: string): { settings: string[]; instructions: string[] } {
+  const present = (names: readonly string[]): string[] =>
+    names.filter((name) => existsSync(join(directory, name)));
+  return { settings: present(AGENT_SETTINGS), instructions: present(AGENT_INSTRUCTIONS) };
 }
 
 /** Returns a function that runs one instance through one arm in a process of its own. */
 export function createProcessRunner(
   config: ProcessConfig,
 ): (input: ProcessRunInput) => Promise<AblationOutcome> {
+  if (!(ISOLATIONS as readonly string[]).includes(config.isolation)) {
+    throw new Error('a run needs a stated isolation: container, dedicated-user or login-exposure-accepted');
+  }
   const now = config.now ?? Date.now;
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const passEnv = config.passEnv ?? DEFAULT_PASS_ENV;
+  // Fails here, before any run, when a refused name is listed.
+  childEnv({ data: '', tmp: '', home: '', outcomeFile: '' }, passEnv);
 
-  return async ({ instance, arm, options }) => {
+  return async ({ instance, arm, options, signal }) => {
     const { instanceId, repo, baseCommit, problemStatement } = instance;
     assertInstanceId(instanceId);
     const started = now();
-    const errored = (stage: 'prepare' | 'pipeline'): AblationOutcome =>
+    const stamp = (outcome: AblationOutcome, extra: Partial<AblationRecord>): AblationOutcome => ({
+      prediction: outcome.prediction,
+      record: { ...outcome.record, isolation: config.isolation, ...extra },
+    });
+    const errored = (stage: 'prepare' | 'timeout' | 'refused'): AblationOutcome =>
       buildErroredOutcome({
         instanceId,
         arm: { id: arm, stubbed: stubbedStagesOf(arm) },
@@ -192,33 +430,88 @@ export function createProcessRunner(
         stage,
       });
 
+    // One private directory per run holds everything, so nothing can be planted beside it.
+    await mkdir(config.workRoot, { recursive: true });
+    const root = await mkdtemp(join(config.workRoot, `${instanceId}-run-`));
+    const dirs: RunDirs = {
+      root,
+      data: join(root, 'data'),
+      tmp: join(root, 'tmp'),
+      home: config.home ?? join(root, 'home'),
+      outcomeFile: join(root, 'out', 'outcome.json'),
+    };
+    const removeAll = async (cloned?: ClonedInstance): Promise<boolean> => {
+      const results = await Promise.allSettled([
+        ...(cloned === undefined ? [] : [cloned.dispose()]),
+        rm(root, { recursive: true, force: true }),
+      ]);
+      return results.every((result) => result.status === 'fulfilled');
+    };
+
     let cloned: ClonedInstance;
     try {
-      cloned = await config.clone({ instanceId, repo, baseCommit });
+      cloned = await config.clone({ instanceId, repo, baseCommit }, root);
     } catch {
-      return errored('prepare');
+      await removeAll();
+      return stamp(errored('prepare'), {});
     }
 
-    const env = childEnv(cloned.directory, passEnv);
-    const extra = [`${cloned.directory}-data`, `${cloned.directory}-tmp`];
     let outcome: AblationOutcome;
     try {
-      await Promise.all(extra.map((path) => mkdir(path, { recursive: true })));
-      const job: ChildJob = {
-        instanceId,
-        repo,
-        baseCommit,
-        problemStatement,
-        arm,
-        ...(options !== undefined ? { options } : {}),
-        ...(config.stageSettings !== undefined ? { stageSettings: config.stageSettings } : {}),
-      };
-      const result = await runChild(config.childEntry, cloned.directory, env, job, timeoutMs);
-      outcome = (result.ok ? readOutcome(result.stdout, instanceId, arm) : undefined) ?? errored('pipeline');
-    } catch {
-      outcome = errored('pipeline');
+      const agentFiles = findAgentFiles(cloned.directory);
+      const found = [...agentFiles.settings, ...agentFiles.instructions];
+      if (agentFiles.settings.length > 0) {
+        outcome = stamp(errored('refused'), { agentFiles: found });
+      } else {
+        for (const path of [
+          dirs.data,
+          dirs.tmp,
+          join(root, 'out'),
+          ...(config.home === undefined ? [dirs.home] : []),
+        ]) {
+          await mkdir(path, { mode: 0o700 });
+        }
+        const job: ChildJob = {
+          instanceId,
+          repo,
+          baseCommit,
+          problemStatement,
+          arm,
+          ...(options !== undefined ? { options } : {}),
+          ...(config.stageSettings !== undefined ? { stageSettings: config.stageSettings } : {}),
+        };
+        const end = await runChild({
+          entry: config.childEntry,
+          cwd: cloned.directory,
+          env: childEnv(dirs, passEnv),
+          job,
+          timeoutMs,
+          signal,
+          logFile:
+            config.logDir === undefined
+              ? undefined
+              : join(config.logDir, `${instanceId}-${arm}-${String(started)}.log`),
+        });
+        if (end === 'aborted') throw new HarnessFaultError('the run was cancelled');
+        if (end === 'timeout') {
+          outcome = stamp(errored('timeout'), { agentFiles: found });
+        } else {
+          const text = end === 'exited' ? await readOutcomeFile(dirs.outcomeFile) : undefined;
+          const read =
+            text === undefined
+              ? undefined
+              : readOutcome(text, { instanceId, arm, baseCommit, durationMs: now() - started });
+          // The runner in the child records a failing pipeline itself, so anything else is a harness fault.
+          if (read === undefined)
+            throw new HarnessFaultError('the child process did not return a usable outcome');
+          outcome = stamp(read, { agentFiles: found });
+        }
+      }
+    } catch (error) {
+      await removeAll(cloned);
+      throw error;
     }
-    const removed = await removeAll(extra, cloned);
-    return { prediction: outcome.prediction, record: { ...outcome.record, checkoutRemoved: removed } };
+    const removed = await removeAll(cloned);
+    return stamp(outcome, { checkoutRemoved: removed });
   };
 }

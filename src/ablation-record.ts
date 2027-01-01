@@ -52,8 +52,19 @@ export type PatchStatus =
  */
 export type PlanStatus = 'approved' | 'stubbed' | 'empty' | 'no_quorum' | 'unapproved' | Unmeasured;
 
-/** `prepare`: the checkout could not be made. `pipeline`: the pipeline threw. */
-export type ErrorStage = 'none' | 'prepare' | 'pipeline';
+/**
+ * - `prepare`: the checkout could not be made.
+ * - `pipeline`: the pipeline threw.
+ * - `timeout`: the run was stopped at its time limit.
+ * - `refused`: the harness would not run the instance, for example because
+ *   its repository carries agent settings that could run code.
+ */
+export const ERROR_STAGES = ['none', 'prepare', 'pipeline', 'timeout', 'refused'] as const;
+export type ErrorStage = (typeof ERROR_STAGES)[number];
+
+/** How the process that ran the pipeline was kept away from the operator's logins. */
+export const ISOLATIONS = ['container', 'dedicated-user', 'login-exposure-accepted'] as const;
+export type Isolation = (typeof ISOLATIONS)[number];
 
 export type TaskCounts = Readonly<Record<DevPipelineResult['tasks'][number]['status'], number>>;
 
@@ -68,6 +79,10 @@ export interface AblationRecord {
   readonly errorStage: ErrorStage;
   /** Whether the scratch checkout was removed. Set by the runner. */
   readonly checkoutRemoved: boolean | Unmeasured;
+  /** Set by the process runner. Unmeasured when the run was not in a process of its own. */
+  readonly isolation: Isolation | Unmeasured;
+  /** Agent instruction or settings files found in the checkout. Set by the process runner. */
+  readonly agentFiles: readonly string[] | Unmeasured;
   /**
    * What the pipeline said about its own run. Not the SWE-bench verdict. In an
    * arm with a stubbed review it rests on that stub.
@@ -184,6 +199,8 @@ export function buildAblationOutcome(input: RecordInput): AblationOutcome {
     pipelineThrew: false,
     errorStage: 'none',
     checkoutRemoved: UNMEASURED,
+    isolation: UNMEASURED,
+    agentFiles: UNMEASURED,
     // A run whose capture was tampered with does not get to report success.
     pipelineSelfReportedCompleted: tampered ? false : result.completed,
     planStatus: planStatusOf(result, stubbed.includes('vote')),
@@ -213,7 +230,7 @@ export function buildAblationOutcome(input: RecordInput): AblationOutcome {
  * The error text is not kept: it can carry host paths.
  */
 export function buildErroredOutcome(
-  input: RunIdentity & { readonly stage?: 'prepare' | 'pipeline' },
+  input: RunIdentity & { readonly stage?: Exclude<ErrorStage, 'none'> },
 ): AblationOutcome {
   const { instanceId, arm, durationMs } = input;
   assertInstanceId(instanceId);
@@ -224,6 +241,8 @@ export function buildErroredOutcome(
     pipelineThrew: true,
     errorStage: input.stage ?? 'pipeline',
     checkoutRemoved: UNMEASURED,
+    isolation: UNMEASURED,
+    agentFiles: UNMEASURED,
     pipelineSelfReportedCompleted: UNMEASURED,
     planStatus: UNMEASURED,
     voteIterations: UNMEASURED,

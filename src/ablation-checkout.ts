@@ -72,6 +72,14 @@ export interface GitEnvOptions {
   readonly allowLocalSource?: boolean;
 }
 
+/** Keeps only absolute entries, so a directory the process stands in can never supply a program. */
+export function absolutePath(path: string | undefined): string {
+  return (path ?? '')
+    .split(':')
+    .filter((entry) => entry.startsWith('/'))
+    .join(':');
+}
+
 /** Git sees no user or system configuration, no credentials and no prompt. */
 export function gitEnv(options: GitEnvOptions = {}): NodeJS.ProcessEnv {
   const inherited: NodeJS.ProcessEnv = {};
@@ -81,7 +89,7 @@ export function gitEnv(options: GitEnvOptions = {}): NodeJS.ProcessEnv {
   }
   return {
     ...inherited,
-    PATH: process.env['PATH'] ?? '',
+    PATH: absolutePath(process.env['PATH']),
     HOME: '/nonexistent',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
@@ -153,8 +161,13 @@ export function pickSettings(settings: StageSettings | undefined): StageSettings
   };
 }
 
-/** Returns a function that clones one instance's repository at its base commit. */
-export function createClone(config: CloneConfig): (checkout: InstanceCheckout) => Promise<ClonedInstance> {
+export type CloneInstance = (checkout: InstanceCheckout, parent?: string) => Promise<ClonedInstance>;
+
+/**
+ * Returns a function that clones one instance's repository at its base commit.
+ * The clone goes into a new directory under `parent`, or under the work root.
+ */
+export function createClone(config: CloneConfig): CloneInstance {
   const timeout = config.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
   const source = config.cloneSource ?? githubSource;
 
@@ -171,14 +184,14 @@ export function createClone(config: CloneConfig): (checkout: InstanceCheckout) =
     if (inside) throw new Error('work root must not be inside a git repository');
   }
 
-  return async ({ instanceId, repo, baseCommit }) => {
+  return async ({ instanceId, repo, baseCommit }, parent) => {
     assertInstanceId(instanceId);
     if (!REPO.test(repo)) throw new Error('repo must look like owner/name');
     if (!FULL_SHA.test(baseCommit)) throw new Error('base commit must be a full lowercase commit hash');
 
     await mkdir(config.workRoot, { recursive: true });
     await assertOutsideRepository();
-    const directory = await mkdtemp(join(config.workRoot, `${instanceId}-`));
+    const directory = await mkdtemp(join(parent ?? config.workRoot, `${instanceId}-`));
     const remove = (): Promise<void> => rm(directory, { recursive: true, force: true });
     try {
       // No checkout during clone, so the only tree ever written is the base commit.
