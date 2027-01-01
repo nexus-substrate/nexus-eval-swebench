@@ -3,9 +3,9 @@
 **Status: a draft that has never been carried out.** No scoring machine has been
 made, no image has been fetched, the evaluation tool has not been run by this
 project, and no patch has been scored. The tool's behaviour described here was
-read from its source at one commit and not tried. Several steps have no command
-of ours yet and are marked **not built**; until they are, this cannot be
-followed end to end. Read `docs/ablation-scoring-design.md` first: it gives the
+read from its source at one commit and not tried. The network guard of S5 is
+marked **not built**; until it is, this cannot be followed end to end. The
+commands of ours have been run on made-up files only. Read `docs/ablation-scoring-design.md` first: it gives the
 reasons, and this file only orders steps 3 to 8 of its plan.
 
 It takes over where `docs/ablation-vm-runbook.md` ends, after "Getting the
@@ -39,7 +39,8 @@ agent session does either, and none runs on the scoring machine.
 ## S1. Make the scoring machine, on the laptop
 
 A second virtual machine, apart from the agent machine, on a network and bridge
-of its own, with Docker and Python 3.10 or later (the tool asks for 3.10). Of
+of its own, with Docker and Python 3.12 on x86-64 (the tool
+asks for 3.10 or later; the lock file of S2 is made for 3.12). Of
 the pilot runbook, only the making of the machine applies: none of its sign-in
 steps do. No CLI sign-in, no `docker login`, no registry or dataset token, ever.
 Size its disk for the images: their sizes are not known yet. Its memory and
@@ -48,12 +49,27 @@ container.
 
 ## S2. Install the tool at the pinned commit, in the machine
 
-Fetch the repository, check out the commit above and confirm `git rev-parse
-HEAD` prints it. Install it into a fresh Python environment.
+Copy `scoring/evaluation-tool.lock` of this repository to the machine, then:
 
-**Not built:** a lock file with hashes for the tool's dependencies. Without
-one, the install takes whatever versions the index serves that day, and the run
-is not repeatable. Write down `pip freeze` at the least.
+```sh
+git clone https://github.com/SWE-rebench/SWE-bench-fork /srv/scoring/swe-bench-fork
+git -C /srv/scoring/swe-bench-fork checkout --detach e4907b7a90eafaa1f0a6428fd04fe31cdd8b4284
+git -C /srv/scoring/swe-bench-fork rev-parse HEAD      # must print that commit
+python3.12 -m venv /srv/scoring/venv
+/srv/scoring/venv/bin/pip install --require-hashes --only-binary :all: --no-deps \
+  -r evaluation-tool.lock
+/srv/scoring/venv/bin/pip check                        # must find nothing broken
+```
+
+The lock names every package the tool needs, each at one version with the
+hashes of its files, and `pip` refuses anything else. It holds the versions that
+were current when the tool's commit was made, so known faults fixed since are
+still in them: one more reason for a machine with nothing on it. `scoring/lock.sh`
+makes it again. The `pip` lines have been tried on another machine; the tool has
+not been run with these packages.
+
+The tool itself is not installed, so nothing of it is built: S6 and S7 run it
+from its checkout.
 
 ## S3. Make the rows file, on the laptop
 
@@ -157,10 +173,12 @@ trusted as much as the machine it came from. It has been run on made-up files on
 first one does, and goes to the scoring machine only. An image that cannot be fetched stops
 this step: its task has to be left out of the pick, or the image found.
 
-**Not known:** whether the container engine's Python library finds an image by
-a name with a digest, as the tool asks for it. Read in the source, the tool
-looks for the image on the machine first and pulls only when it is not there.
-That is found out in S6, with the network closed, since trying it means running
+**Not known:** whether the container engine finds an image by a name with a
+digest when the tool asks for it. Read in the source, the tool looks for the
+image on the machine first and pulls only when it is not there. The Python
+library of the lock file was tried against a stand-in for the engine, and hands
+the name on as it is, to look the image up and to make a container. The engine
+itself is found out in S6, with the network closed, since trying it means running
 a row's commands; if it does not, this plan needs changing before anything is
 scored.
 
@@ -194,7 +212,7 @@ Only now copy the pinned rows file from S4 to the machine. From a new, empty wor
 under a fixed path, `/srv/scoring/runs/<run id>`:
 
 ```sh
-python -m swebench.harness.run_evaluation \
+PYTHONPATH=/srv/scoring/swe-bench-fork /srv/scoring/venv/bin/python -m swebench.harness.run_evaluation \
   --dataset_name /srv/scoring/rows.jsonl \
   --predictions_path gold \
   --instance_ids <id> <id> <id> \
@@ -259,7 +277,7 @@ machine. The patches in it are hostile text; score-prep checked the file's
 shape, not its patches. For each arm, from its own new working directory:
 
 ```sh
-python -m swebench.harness.run_evaluation \
+PYTHONPATH=/srv/scoring/swe-bench-fork /srv/scoring/venv/bin/python -m swebench.harness.run_evaluation \
   --dataset_name /srv/scoring/rows.jsonl \
   --predictions_path /srv/scoring/predictions-<arm>.jsonl \
   --instance_ids <the ids in that file that passed S6> \

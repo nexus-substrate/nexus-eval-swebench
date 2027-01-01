@@ -114,8 +114,9 @@ are under `swebench/harness/`.
 
 Still not known: whether the pilot's three rows in `test` equal their rows in
 `2026_03`; whether the image exists for each, and its size; whether their tests
-need the network; whether the container engine's Python library really accepts a
-name with a digest; how the tool's log parsers read test output; whether this commit matches the dataset as it is today.
+need the network; whether the container engine finds an image by a name
+with a digest (its Python library hands such a name on unchanged, tried against a
+stand-in for the engine); how the tool's log parsers read test output; whether this commit matches the dataset as it is today.
 
 ## The plan
 
@@ -159,7 +160,7 @@ first run or a resumed one.
    tools that read the file. The patch itself stays hostile and is contained
    only by the machine.
 3. **Pin the evaluation.** One commit of the fork, installed in a fresh Python
-   environment from a lock file with hashes. The rows of the picked tasks are
+   environment from a lock file with hashes (`scoring/evaluation-tool.lock`). The rows of the picked tasks are
    kept in a file of our own, compared with the pick, and given to the tool as
    a local file, so nothing is loaded from the dataset when it runs. A row that
    asks for any Linux capability is refused before anything runs, and so is a
@@ -170,8 +171,8 @@ first run or a resumed one.
    pulled once by the name in its row; the digest it resolved to goes into the
    scoring record beside the original name, and the row's `image_name` in our
    file is rewritten to the same repository at that digest, so every later run
-   asks for it. Whether the engine's library
-   takes such a name is the first thing to try. The namespace flag is always
+   asks for it. Whether the engine
+   finds an image by such a name is the first thing to try. The namespace flag is always
    given a value and the cache level is set to keep instance images, since the
    other settings build or delete. If a digest changes, the reference-fix run
    is done again. A digest fixes which image runs, not who built it: the images
