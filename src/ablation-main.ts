@@ -9,21 +9,28 @@ import { fileURLToPath } from 'node:url';
 
 import { runBatch } from './ablation-batch.js';
 import { createClone } from './ablation-checkout.js';
-import { inContainer, readText, runAblationCli } from './ablation-cli.js';
-import { createProcessRunner } from './ablation-process.js';
+import { inContainer, readText, realPathOf, runAblationCli } from './ablation-cli.js';
+import { assertHome, createProcessRunner } from './ablation-process.js';
 
+// The first signal cancels the batch, which then finishes its files and removes
+// its lock. The listener stays on, because the process runner raises the signal
+// again once it has stopped its children. A third delivery ends the process.
 const stop = new AbortController();
-process.once('SIGINT', () => {
+let signals = 0;
+function onSignal(): void {
+  signals += 1;
   stop.abort();
-});
-process.once('SIGTERM', () => {
-  stop.abort();
-});
+  if (signals > 2) process.exit(130);
+}
+process.on('SIGINT', onSignal);
+process.on('SIGTERM', onSignal);
 
 try {
   const code = await runAblationCli(process.argv.slice(2), {
     readFile: readText,
-    inContainer,
+    inContainer: () => inContainer(),
+    realPath: realPathOf,
+    assertHome,
     createRunner: (config) =>
       createProcessRunner({
         ...config,
@@ -34,8 +41,11 @@ try {
     write: (text) => process.stdout.write(text),
     signal: stop.signal,
   });
-  process.exit(code);
+  process.exitCode = code;
 } catch (error) {
   process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
-  process.exit(2);
+  process.exitCode = 2;
+} finally {
+  process.off('SIGINT', onSignal);
+  process.off('SIGTERM', onSignal);
 }

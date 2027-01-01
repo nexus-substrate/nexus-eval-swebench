@@ -181,6 +181,17 @@ interface RunDirs {
   readonly home: string;
 }
 
+/** True when an address carries a user name or password. An address that cannot be read counts. */
+function hasLogin(address: string): boolean {
+  if (address.includes('@')) return true;
+  try {
+    const url = new URL(address);
+    return url.username !== '' || url.password !== '';
+  } catch {
+    return false;
+  }
+}
+
 /** The child's environment: the listed names, then the settings the harness owns. */
 export function childEnv(
   dirs: Omit<RunDirs, 'root'>,
@@ -191,7 +202,11 @@ export function childEnv(
   for (const name of passEnv) {
     if (REFUSED_ENV.test(name)) throw new Error(`environment name ${name} may not be passed to a run`);
     const value = process.env[name];
-    if (value !== undefined) env[name] = name === 'PATH' ? absolutePath(value) : value;
+    if (value === undefined) continue;
+    if (/^https?_proxy$/i.test(name) && hasLogin(value)) {
+      throw new Error(`${name} carries a user name or password, which the run's agents could read`);
+    }
+    env[name] = name === 'PATH' ? absolutePath(value) : value;
   }
   return {
     ...env,
@@ -510,15 +525,17 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
 }
 
 /**
- * A home directory named by the caller must not be the operator's own, or hold
- * push access, unless the caller has accepted that exposure by name.
+ * A home directory named by the caller must exist, and must not be the
+ * operator's own or hold push access, unless the caller has accepted that
+ * exposure by name. In a container the operator's own home is allowed, since
+ * the container's home is the one made for the run; push access is still refused.
  */
-async function assertHome(home: string, isolation: Isolation): Promise<void> {
-  if (isolation === 'login-exposure-accepted') return;
+export async function assertHome(home: string, isolation: Isolation): Promise<void> {
   const real = await realpath(home);
+  if (isolation === 'login-exposure-accepted') return;
   // The operator's home may not resolve; then it cannot be the same directory.
   const own = await realpath(homedir()).catch(() => undefined);
-  if (real === own) {
+  if (real === own && isolation !== 'container') {
     throw new Error("the home directory for a run must not be the operator's own");
   }
   const found = PUSH_ACCESS.filter((name) => existsSync(join(real, name)));

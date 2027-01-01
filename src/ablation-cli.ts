@@ -6,11 +6,12 @@
  * nothing. With it, every run calls models.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, basename, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 
-import { type BatchInput, type BatchSummary, PILOT_LIMIT } from './ablation-batch.js';
+import { type BatchInput, type BatchSummary, PILOT_LIMIT, assertBatch } from './ablation-batch.js';
+import { assertCheckout } from './ablation-checkout.js';
 import type { ProcessConfig } from './ablation-process.js';
 import { ISOLATIONS, type Isolation, assertInstanceId } from './ablation-record.js';
 import { ARM_IDS, type ArmId, isArmId } from './arms.js';
@@ -23,13 +24,16 @@ Usage:
 
 Required:
   --instances <file>      JSON lines; each line has instance_id, repo, base_commit, problem_statement.
+                          A line that carries the fix, the tests or hints is refused: strip them first.
   --arms <list>           Comma-separated: ${ARM_IDS.join(', ')}.
   --out <dir>             Output directory (outcomes, records, predictions, manifest).
   --work-root <dir>       Scratch directory for checkouts. Must not be inside a repository.
-  --isolation <kind>      ${ISOLATIONS.join(' | ')}. 'container' is refused outside a container.
+  --isolation <kind>      ${ISOLATIONS.join(' | ')}. 'container' is refused when no
+                          sign of a container is found (a guard against accidents, not a proof).
 
 Options:
-  --home <dir>            Home directory for the runs (the one holding the CLI logins).
+  --home <dir>            Home directory for the runs (the one holding the CLI logins). The run's
+                          agents can read it. Default: a fresh empty directory per run.
   --disable-cli <list>    Comma-separated CLI slots the pipeline must not use, e.g. opencode.
   --timeout-ms <n>        Limit for one run. Default: one hour.
   --log-dir <dir>         Keep each run's error output here.
@@ -41,6 +45,8 @@ Options:
 
 /** What one call of the command line asked for. */
 export interface AblationPlan {
+  /** The instances file, as a full path. */
+  readonly instancesFile: string;
   readonly instances: readonly SweBenchInstance[];
   readonly arms: readonly ArmId[];
   readonly outDir: string;
@@ -60,6 +66,10 @@ export interface AblationCliDeps {
   readonly readFile: (path: string) => string;
   /** True when this process runs inside a container. */
   readonly inContainer: () => boolean;
+  /** The path with links followed, as far as it exists. */
+  readonly realPath: (path: string) => string;
+  /** Refuses a home directory that is missing or holds push access. `assertHome` in a real run. */
+  readonly assertHome: (home: string, isolation: Isolation) => Promise<void>;
   /** Builds the function that runs one instance under one arm. */
   readonly createRunner: (config: Omit<ProcessConfig, 'clone' | 'childEntry'>) => BatchInput['runOne'];
   readonly runBatch: (input: BatchInput) => Promise<BatchSummary>;
@@ -67,10 +77,60 @@ export interface AblationCliDeps {
   readonly signal?: AbortSignal;
 }
 
-/** Docker and Podman each leave one of these files in a container. */
-export function inContainer(): boolean {
-  return existsSync('/.dockerenv') || existsSync('/run/.containerenv');
+/**
+ * Looks for a sign of a container: the file Docker or Podman leaves, or the
+ * variable Kubernetes sets. Anyone can make these, so it guards against
+ * accidents only.
+ */
+export function inContainer(
+  exists: (path: string) => boolean = existsSync,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (
+    exists('/.dockerenv') || exists('/run/.containerenv') || (env['KUBERNETES_SERVICE_HOST'] ?? '') !== ''
+  );
 }
+
+/** Follows links in the part of a path that exists, and keeps the rest as written. */
+export function realPathOf(path: string): string {
+  const full = resolve(path);
+  if (existsSync(full)) return realpathSync(full);
+  const parent = dirname(full);
+  return parent === full ? full : join(realPathOf(parent), basename(full));
+}
+
+function within(inner: string, outer: string): boolean {
+  return inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : outer + sep);
+}
+
+/**
+ * Results, logs and the instances file must be out of reach of the directories
+ * a run's agents work in. The same user can still read them; only the
+ * container's mounts stop that.
+ */
+export function assertApart(plan: AblationPlan, realPath: (path: string) => string): void {
+  const reach = [
+    ['--work-root', plan.workRoot],
+    ...(plan.home !== undefined ? [['--home', plan.home]] : []),
+  ].map(([flag, path]) => [flag, realPath(path as string)] as const);
+  const kept = [
+    ['--out', plan.outDir],
+    ['--instances', plan.instancesFile],
+    ...(plan.logDir !== undefined ? [['--log-dir', plan.logDir]] : []),
+  ].map(([flag, path]) => [flag, realPath(path as string)] as const);
+  for (const [keptFlag, keptPath] of kept) {
+    for (const [reachFlag, reachPath] of reach) {
+      if (within(keptPath, reachPath)) throw new Error(`${keptFlag} must not be inside ${reachFlag}`);
+    }
+  }
+  const [work, home] = reach;
+  if (work !== undefined && home !== undefined && (within(work[1], home[1]) || within(home[1], work[1]))) {
+    throw new Error('--work-root and --home must not be inside one another');
+  }
+}
+
+/** Fields of a dataset row that give the answer away. */
+const ANSWER_FIELDS = ['patch', 'test_patch', 'hints_text', 'FAIL_TO_PASS', 'PASS_TO_PASS'];
 
 function text(value: unknown, name: string, line: number): string {
   if (typeof value !== 'string' || value === '') {
@@ -80,39 +140,56 @@ function text(value: unknown, name: string, line: number): string {
 }
 
 /**
- * Reads instances from JSON lines. The reference fix and the test patch are
- * left out on purpose: nothing in a run may see them.
+ * Reads instances from JSON lines. A row that carries the reference fix, the
+ * tests or hints is refused: a run's agents work as the same user and could
+ * open the file, so only a stripped file may be used.
  */
 export function parseInstances(content: string): SweBenchInstance[] {
   const instances: SweBenchInstance[] = [];
   const seen = new Set<string>();
-  content.split('\n').forEach((raw, index) => {
-    if (raw.trim() === '') return;
-    const line = index + 1;
-    let row: unknown;
-    try {
-      row = JSON.parse(raw);
-    } catch {
-      throw new Error(`instances line ${String(line)}: not JSON`);
-    }
-    if (typeof row !== 'object' || row === null || Array.isArray(row)) {
-      throw new Error(`instances line ${String(line)}: not an object`);
-    }
-    const fields = row as Record<string, unknown>;
-    const instanceId = text(fields['instance_id'], 'instance_id', line);
-    assertInstanceId(instanceId);
-    if (seen.has(instanceId))
-      throw new Error(`instances line ${String(line)}: ${instanceId} is listed twice`);
-    seen.add(instanceId);
-    instances.push({
-      instanceId,
-      repo: text(fields['repo'], 'repo', line),
-      baseCommit: text(fields['base_commit'], 'base_commit', line),
-      problemStatement: text(fields['problem_statement'], 'problem_statement', line),
-      testPatch: '',
-      patch: '',
+  content
+    .replace(/^\uFEFF/, '')
+    .split('\n')
+    .forEach((raw, index) => {
+      if (raw.trim() === '') return;
+      const line = index + 1;
+      let row: unknown;
+      try {
+        row = JSON.parse(raw);
+      } catch {
+        throw new Error(`instances line ${String(line)}: not JSON`);
+      }
+      if (typeof row !== 'object' || row === null || Array.isArray(row)) {
+        throw new Error(`instances line ${String(line)}: not an object`);
+      }
+      const fields = row as Record<string, unknown>;
+      const answers = ANSWER_FIELDS.filter((name) => name in fields);
+      if (answers.length > 0) {
+        throw new Error(
+          `instances line ${String(line)}: carries ${answers.join(', ')}; strip these from the file first`,
+        );
+      }
+      const instanceId = text(fields['instance_id'], 'instance_id', line);
+      assertInstanceId(instanceId);
+      if (seen.has(instanceId))
+        throw new Error(`instances line ${String(line)}: ${instanceId} is listed twice`);
+      seen.add(instanceId);
+      const repo = text(fields['repo'], 'repo', line);
+      const baseCommit = text(fields['base_commit'], 'base_commit', line);
+      try {
+        assertCheckout({ instanceId, repo, baseCommit });
+      } catch (error) {
+        throw new Error(`instances line ${String(line)}: ${(error as Error).message}`, { cause: error });
+      }
+      instances.push({
+        instanceId,
+        repo,
+        baseCommit,
+        problemStatement: text(fields['problem_statement'], 'problem_statement', line),
+        testPatch: '',
+        patch: '',
+      });
     });
-  });
   if (instances.length === 0) throw new Error('the instances file holds no instance');
   return instances;
 }
@@ -178,8 +255,10 @@ export function parseAblationArgs(
     throw new Error(`unknown isolation ${JSON.stringify(isolation)}; known: ${ISOLATIONS.join(', ')}`);
   }
   const timeoutMs = parseTimeout(values['timeout-ms']);
+  const instancesFile = resolve(required(values.instances, '--instances'));
   return {
-    instances: parseInstances(readFile(required(values.instances, '--instances'))),
+    instancesFile,
+    instances: parseInstances(readFile(instancesFile)),
     arms: parseArms(values.arms),
     outDir: resolve(required(values.out, '--out')),
     workRoot: resolve(required(values['work-root'], '--work-root')),
@@ -204,6 +283,7 @@ function describe(plan: AblationPlan): string {
     `home: ${plan.home ?? 'a fresh empty directory per run'}`,
     `CLI slots switched off: ${plan.disabledClis.length > 0 ? plan.disabledClis.join(', ') : 'none'}`,
     `voters: ${plan.quick ? 'three' : 'seven'}`,
+    `approved by: ${plan.approvedBy ?? 'nobody (pilot size)'}`,
     `output: ${plan.outDir}`,
     '',
   ].join('\n');
@@ -217,9 +297,20 @@ export async function runAblationCli(args: readonly string[], deps: AblationCliD
     return 0;
   }
   if (plan.isolation === 'container' && !deps.inContainer()) {
-    throw new Error('--isolation container was stated, but this process is not in a container');
+    throw new Error(
+      '--isolation container was stated, but no sign of a container was found ' +
+        '(no /.dockerenv, no /run/.containerenv, no KUBERNETES_SERVICE_HOST)',
+    );
   }
-  // Built before anything is printed, so a refused setting stops a dry run too.
+  // Everything is checked before anything is printed, so a refused setting stops a dry run too.
+  const batch = {
+    instances: plan.instances,
+    arms: plan.arms,
+    ...(plan.approvedBy !== undefined && { approvedBy: plan.approvedBy }),
+  };
+  assertBatch(batch);
+  assertApart(plan, deps.realPath);
+  if (plan.home !== undefined) await deps.assertHome(plan.home, plan.isolation);
   const runOne = deps.createRunner({
     workRoot: plan.workRoot,
     isolation: plan.isolation,
@@ -235,11 +326,9 @@ export async function runAblationCli(args: readonly string[], deps: AblationCliD
     return 0;
   }
   const summary = await deps.runBatch({
-    instances: plan.instances,
-    arms: plan.arms,
+    ...batch,
     runOne,
     outDir: plan.outDir,
-    ...(plan.approvedBy !== undefined && { approvedBy: plan.approvedBy }),
     ...(deps.signal !== undefined && { signal: deps.signal }),
   });
   deps.write(

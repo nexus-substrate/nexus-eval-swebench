@@ -162,6 +162,13 @@ export function pickSettings(settings: StageSettings | undefined): StageSettings
   };
 }
 
+/** Refuses an instance whose id, repository or base commit is not in the expected form. */
+export function assertCheckout({ instanceId, repo, baseCommit }: InstanceCheckout): void {
+  assertInstanceId(instanceId);
+  if (!REPO.test(repo)) throw new Error('repo must look like owner/name');
+  if (!FULL_SHA.test(baseCommit)) throw new Error('base commit must be a full lowercase commit hash');
+}
+
 export type CloneInstance = (checkout: InstanceCheckout, parent?: string) => Promise<ClonedInstance>;
 
 /**
@@ -186,9 +193,7 @@ export function createClone(config: CloneConfig): CloneInstance {
   }
 
   return async ({ instanceId, repo, baseCommit }, parent) => {
-    assertInstanceId(instanceId);
-    if (!REPO.test(repo)) throw new Error('repo must look like owner/name');
-    if (!FULL_SHA.test(baseCommit)) throw new Error('base commit must be a full lowercase commit hash');
+    assertCheckout({ instanceId, repo, baseCommit });
 
     await mkdir(config.workRoot, { recursive: true });
     await assertOutsideRepository();

@@ -212,6 +212,31 @@ describe('childEnv', () => {
     });
   });
 
+  it.each(['http://user:secret@proxy.example:8080', 'http://user@proxy.example', 'user:secret@proxy'])(
+    'refuses a proxy address that carries a login: %s',
+    (address) => {
+      const saved = process.env['HTTPS_PROXY'];
+      process.env['HTTPS_PROXY'] = address;
+      try {
+        expect(() => childEnv(DIRS, ['HTTPS_PROXY'])).toThrow(/user name or password/);
+      } finally {
+        if (saved === undefined) delete process.env['HTTPS_PROXY'];
+        else process.env['HTTPS_PROXY'] = saved;
+      }
+    },
+  );
+
+  it('passes a proxy address without a login', () => {
+    const saved = process.env['HTTPS_PROXY'];
+    process.env['HTTPS_PROXY'] = 'http://proxy.example:8080';
+    try {
+      expect(childEnv(DIRS, ['HTTPS_PROXY'])['HTTPS_PROXY']).toBe('http://proxy.example:8080');
+    } finally {
+      if (saved === undefined) delete process.env['HTTPS_PROXY'];
+      else process.env['HTTPS_PROXY'] = saved;
+    }
+  });
+
   it('keeps only absolute entries of PATH', () => {
     process.env['PATH'] = '/usr/bin::.:node_modules/.bin:/bin';
     expect(childEnv(DIRS, ['PATH'])['PATH']).toBe('/usr/bin:/bin');
@@ -675,9 +700,27 @@ describe('createProcessRunner', () => {
       const saved = process.env['HOME'];
       process.env['HOME'] = home;
       try {
-        await expect(runner({ home })({ instance: INSTANCE, arm: 'full' })).rejects.toThrow(/operator's own/);
+        await expect(
+          runner({ home, isolation: 'dedicated-user' })({ instance: INSTANCE, arm: 'full' }),
+        ).rejects.toThrow(/operator's own/);
+        // In a container the home is the one made for the run.
+        const out = await runner({ home, isolation: 'container' })({ instance: INSTANCE, arm: 'full' });
+        expect(out.record.homeSupplied).toBe(true);
+        mkdirSync(join(home, '.ssh'));
+        await expect(
+          runner({ home, isolation: 'container' })({ instance: INSTANCE, arm: 'full' }),
+        ).rejects.toThrow(/push access: \.ssh/);
       } finally {
         process.env['HOME'] = saved;
+      }
+    });
+
+    it('is refused when it does not exist, whatever the isolation', async () => {
+      const home = join(root, 'no-such-home');
+      for (const isolation of ['container', 'login-exposure-accepted'] as const) {
+        await expect(runner({ home, isolation })({ instance: INSTANCE, arm: 'full' })).rejects.toThrow(
+          /ENOENT/,
+        );
       }
     });
   });
