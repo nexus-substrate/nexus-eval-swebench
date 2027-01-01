@@ -1,0 +1,212 @@
+/**
+ * The checkout step for the ablation runner: clones an instance's repository
+ * at its base commit into its own scratch directory and builds the real
+ * pipeline stages with that directory as their target.
+ *
+ * THIS IS NOT ENOUGH TO RUN AN INSTANCE. The stage target binds only the
+ * implement, review, quality gate and security scan stages to the checkout.
+ * The plan, decompose and vote stages, and the memory the pipeline reads, use
+ * the working directory and data directory of the process. A run must
+ * therefore start one process per instance, with its working directory in the
+ * checkout and its own data and temp directories outside it. That wrapper does
+ * not exist yet, and no instance may be run without it.
+ *
+ * The repository is untrusted. Git runs without a shell, without the user's
+ * or the system's git configuration, without credentials and without
+ * prompting, over https only unless a local source is allowed by name, and
+ * cannot look for a repository above the work root. Cloning runs no code from
+ * the repository. Symbolic links in the repository are checked out as they
+ * are; what may follow them is governed by the pipeline's sandbox, not here.
+ * Submodules and large-file content are not fetched.
+ *
+ * Nothing here calls a model. Building the stages is passed in.
+ */
+
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import type { AgentExecutorConfig, DevPipelineStages } from 'nexus-agents';
+
+import { assertInstanceId } from './ablation-record.js';
+import type { InstanceCheckout, PreparedInstance } from './ablation-runner.js';
+
+/** The stage settings a caller may choose. The directory is set here, never by the caller. */
+export type StageSettings = Pick<AgentExecutorConfig, 'quickMode' | 'votingStrategy' | 'budget'>;
+
+export interface CheckoutConfig {
+  /** Directory that holds the scratch checkouts. Refused when it is inside a repository. */
+  readonly workRoot: string;
+  /** Where to clone a repository from. Defaults to its GitHub address. */
+  readonly cloneSource?: (repo: string) => string;
+  /** Allows a clone from a local path. For tests with a fixture repository only. */
+  readonly allowLocalSource?: boolean;
+  /** `createAgentStages` in a real run. */
+  readonly buildStages: (config: AgentExecutorConfig) => DevPipelineStages;
+  readonly stageSettings?: StageSettings;
+  /** Limit for each git command, in milliseconds. Defaults to ten minutes. */
+  readonly gitTimeoutMs?: number;
+}
+
+const REPO = /^[\w.-]+\/[\w.-]+$/;
+const FULL_SHA = /^[0-9a-f]{40}$/;
+const DEFAULT_GIT_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** Network settings git may inherit. Nothing else from the process environment reaches it. */
+const INHERITED = ['HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy', 'GIT_SSL_CAINFO', 'SSL_CERT_FILE'];
+
+export interface GitEnvOptions {
+  /** Git will not look for a repository in or above this directory's parents. */
+  readonly ceiling?: string;
+  readonly allowLocalSource?: boolean;
+}
+
+/** Git sees no user or system configuration, no credentials and no prompt. */
+export function gitEnv(options: GitEnvOptions = {}): NodeJS.ProcessEnv {
+  const inherited: NodeJS.ProcessEnv = {};
+  for (const name of INHERITED) {
+    const value = process.env[name];
+    if (value !== undefined) inherited[name] = value;
+  }
+  return {
+    ...inherited,
+    PATH: process.env['PATH'] ?? '',
+    HOME: '/nonexistent',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_ASKPASS: '',
+    GIT_ALLOW_PROTOCOL: options.allowLocalSource === true ? 'https:file' : 'https',
+    ...(options.ceiling !== undefined ? { GIT_CEILING_DIRECTORIES: options.ceiling } : {}),
+    LC_ALL: 'C',
+  };
+}
+
+const MAX_OUTPUT_BYTES = 1024 * 1024;
+
+/**
+ * Runs git in its own process group, so that a timeout stops its helpers too.
+ * The error carries the subcommand only: git's own message can hold paths.
+ */
+function runGit(
+  cwd: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', [...args], { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const label = args.find((arg) => !arg.startsWith('-') && !arg.includes('=')) ?? 'command';
+    let out = '';
+    let timedOut = false;
+    const stop = (): void => {
+      if (child.pid === undefined) return;
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        // The group is already gone.
+      }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop();
+    }, timeoutMs);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      if (out.length < MAX_OUTPUT_BYTES) out += chunk;
+    });
+    child.on('error', () => {
+      clearTimeout(timer);
+      reject(new Error(`git ${label} could not start`));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (timedOut) reject(new Error(`git ${label} timed out`));
+      else if (code === 0) resolve(out.trim());
+      else reject(new Error(`git ${label} failed`));
+    });
+  });
+}
+
+function githubSource(repo: string): string {
+  return `https://github.com/${repo}.git`;
+}
+
+function pickSettings(settings: StageSettings | undefined): StageSettings {
+  if (settings === undefined) return {};
+  const { quickMode, votingStrategy, budget } = settings;
+  return {
+    ...(quickMode !== undefined ? { quickMode } : {}),
+    ...(votingStrategy !== undefined ? { votingStrategy } : {}),
+    ...(budget !== undefined ? { budget } : {}),
+  };
+}
+
+/** Returns the `prepare` function the runner takes. */
+export function createCheckout(
+  config: CheckoutConfig,
+): (checkout: InstanceCheckout) => Promise<PreparedInstance> {
+  const timeout = config.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
+  const source = config.cloneSource ?? githubSource;
+
+  const env = gitEnv({ ceiling: config.workRoot, allowLocalSource: config.allowLocalSource === true });
+  const git = (cwd: string, args: readonly string[]): Promise<string> => runGit(cwd, args, env, timeout);
+
+  /** A checkout inside a repository could fall back to that repository if its own were removed. */
+  async function assertOutsideRepository(): Promise<void> {
+    const probe = gitEnv({ allowLocalSource: false });
+    const inside = await runGit(config.workRoot, ['rev-parse', '--show-toplevel'], probe, timeout).then(
+      () => true,
+      () => false,
+    );
+    if (inside) throw new Error('work root must not be inside a git repository');
+  }
+
+  return async ({ instanceId, repo, baseCommit }) => {
+    assertInstanceId(instanceId);
+    if (!REPO.test(repo)) throw new Error('repo must look like owner/name');
+    if (!FULL_SHA.test(baseCommit)) throw new Error('base commit must be a full lowercase commit hash');
+
+    await mkdir(config.workRoot, { recursive: true });
+    await assertOutsideRepository();
+    const directory = await mkdtemp(join(config.workRoot, `${instanceId}-`));
+    const remove = (): Promise<void> => rm(directory, { recursive: true, force: true });
+    try {
+      // No checkout during clone, so the only tree ever written is the base commit.
+      await git(config.workRoot, [
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'core.fsmonitor=false',
+        'clone',
+        '--quiet',
+        '--no-checkout',
+        '--no-recurse-submodules',
+        '--template=',
+        '--',
+        source(repo),
+        directory,
+      ]);
+      await git(directory, [
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'core.fsmonitor=false',
+        'checkout',
+        '--quiet',
+        '--detach',
+        baseCommit,
+      ]);
+      const head = await git(directory, ['rev-parse', 'HEAD']);
+      if (head !== baseCommit) throw new Error('checkout is not at the base commit');
+      const stages = config.buildStages({ ...pickSettings(config.stageSettings), scanTarget: directory });
+      return { stages, dispose: remove };
+    } catch (error) {
+      // A failed removal would leave untrusted files behind, so it is reported, not hidden.
+      await remove().catch(() => {
+        throw new Error('checkout failed and its directory could not be removed', { cause: error });
+      });
+      throw error;
+    }
+  };
+}
