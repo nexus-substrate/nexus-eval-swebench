@@ -25,8 +25,9 @@
  * Nothing here calls a model. The function that runs one instance is passed in.
  */
 
-import { appendFile, mkdir, open, readFile, rename, rm, truncate, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { constants } from 'node:fs';
+import { type FileHandle, lstat, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 
 import {
   type AblationOutcome,
@@ -100,6 +101,32 @@ export function assertBatch(input: Omit<BatchInput, 'runOne' | 'outDir'>): strin
   return approvedBy === '' ? null : approvedBy;
 }
 
+/** What opening something that is not a plain file fails with: a link, a pipe with no reader, a directory. */
+const NOT_PLAIN = new Set(['ELOOP', 'ENXIO', 'EISDIR']);
+
+/**
+ * Opens a file of the output directory, which must be a plain file: a link or
+ * anything else found under one of the batch's names is refused, never
+ * followed, and never waited on.
+ */
+async function openPlain(file: string, flags: number): Promise<FileHandle> {
+  const notPlain = (cause?: unknown): Error =>
+    new Error(`${basename(file)} in the output directory is not a plain file`, { cause });
+  let handle: FileHandle;
+  try {
+    // Without O_NONBLOCK, opening a pipe would wait for its other end for ever.
+    handle = await open(file, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, FILE_MODE);
+  } catch (error) {
+    if (NOT_PLAIN.has((error as NodeJS.ErrnoException).code ?? '')) throw notPlain(error);
+    throw error;
+  }
+  if (!(await handle.stat()).isFile()) {
+    await handle.close();
+    throw notPlain();
+  }
+  return handle;
+}
+
 const key = (instanceId: string, arm: string): string => `${arm}\u0000${instanceId}`;
 
 function isOutcome(value: unknown): value is AblationOutcome {
@@ -123,16 +150,27 @@ function isOutcome(value: unknown): value is AblationOutcome {
  * an outcome of this batch, or that repeats a run, is a fault.
  */
 async function readOutcomes(file: string, wanted: ReadonlySet<string>): Promise<AblationOutcome[]> {
-  let text: string;
+  let handle: FileHandle;
   try {
-    text = await readFile(file, 'utf8');
+    handle = await openPlain(file, constants.O_RDONLY);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
   }
+  let text: string;
+  try {
+    text = await handle.readFile('utf8');
+  } finally {
+    await handle.close();
+  }
   if (text !== '' && !text.endsWith('\n')) {
     const whole = text.slice(0, text.lastIndexOf('\n') + 1);
-    await truncate(file, Buffer.byteLength(whole, 'utf8'));
+    const writable = await openPlain(file, constants.O_WRONLY);
+    try {
+      await writable.truncate(Buffer.byteLength(whole, 'utf8'));
+    } finally {
+      await writable.close();
+    }
     text = whole;
   }
   const outcomes: AblationOutcome[] = [];
@@ -166,7 +204,12 @@ async function writeOrCheckManifest(file: string, manifest: Manifest): Promise<v
   }
   let existing: Partial<Manifest>;
   try {
-    existing = JSON.parse(await readFile(file, 'utf8')) as Partial<Manifest>;
+    const handle = await openPlain(file, constants.O_RDONLY);
+    try {
+      existing = JSON.parse(await handle.readFile('utf8')) as Partial<Manifest>;
+    } finally {
+      await handle.close();
+    }
   } catch (error) {
     throw new Error('manifest.json in the output directory cannot be read', { cause: error });
   }
@@ -180,7 +223,9 @@ async function writeOrCheckManifest(file: string, manifest: Manifest): Promise<v
 
 async function writeWhole(file: string, text: string): Promise<void> {
   const temp = `${file}.tmp`;
-  await writeFile(temp, text, { mode: FILE_MODE });
+  // Made anew each time, so whatever was left under the temporary name is never written through.
+  await rm(temp, { force: true, recursive: true });
+  await writeFile(temp, text, { flag: 'wx', mode: FILE_MODE });
   await rename(temp, file);
 }
 
@@ -201,6 +246,10 @@ export async function runBatch(input: BatchInput): Promise<BatchSummary> {
   const approvedBy = assertBatch(input);
   const { instances, arms, runOne, outDir, signal } = input;
   await mkdir(outDir, { recursive: true, mode: 0o700 });
+  // Checked for the directory itself only; what is above it is the caller's choice.
+  if ((await lstat(outDir)).isSymbolicLink()) {
+    throw new Error('the output directory is a link; name the directory itself');
+  }
 
   const lockFile = join(outDir, 'lock');
   let lock;
@@ -262,7 +311,15 @@ export async function runBatch(input: BatchInput): Promise<BatchSummary> {
             throw new Error('a run returned an outcome for another instance or arm');
           }
           // One whole line per run: a crash leaves either the line or nothing that resume keeps.
-          await appendFile(outcomesFile, `${JSON.stringify(outcome)}\n`, { mode: FILE_MODE });
+          const appending = await openPlain(
+            outcomesFile,
+            constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT,
+          );
+          try {
+            await appending.writeFile(`${JSON.stringify(outcome)}\n`);
+          } finally {
+            await appending.close();
+          }
           outcomes.push(outcome);
           ran += 1;
         }
