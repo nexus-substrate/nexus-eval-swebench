@@ -53,7 +53,7 @@ function referenceOf(name: string): Reference {
 /**
  * One spelling for the spellings of a repository that the container engine
  * takes as the same: the default registry may be left out, and so may its
- * `library/`, and a registry's name has no case.
+ * `library/`. A registry is a host name, and is compared without case.
  */
 function canonical(repository: string): string {
   const parts = repository.split('/');
@@ -159,7 +159,9 @@ and pin-record.json with both names.
 Every image must have exactly one digest of its own repository; anything else is refused.
 Exit 0: written. Exit 2: refused or failed. A failure while writing leaves --out incomplete, and
 says so.
-A digest fixes which image runs, not whether it can be trusted. It calls no model and no network,
+A digest fixes which image runs, not whether it can be trusted. That it is the one the tag stood for
+cannot be told here: the digests file is trusted as much as the machine it came from.
+The rows hold the fix and the tests. The output goes to the scoring machine only. It calls no model and no network,
 and has been run on made-up files only.
 `;
 

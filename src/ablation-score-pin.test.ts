@@ -73,6 +73,11 @@ describe('pinImages', () => {
       `ns/one:latest reg.example/ns/one@${D1}\n`,
       /no digest of that/,
     ],
+    [
+      'a digest at a registry that is not the one of the row',
+      `ns/one:latest ns/one@${D1}\nreg.example:5000/ns/two other.example/ns/two@${D2}\n`,
+      /line 2.*no digest of that/,
+    ],
     ['two digests of the repository', `ns/one:latest ns/one@${D1} ns/one@${D2}\n`, /more than one digest/],
     ['no digest', 'ns/one:latest\n', /no digest/],
     ['a tag in place of a digest', 'ns/one:latest ns/one:v1\n', /line 1.*not a digest/],
@@ -104,14 +109,27 @@ describe('pinImages', () => {
   });
 
   it.each([
-    ['no row', ''],
-    ['a row that is not JSON', '{oops\n'],
-    ['a row with no id', '{"image_name":"ns/one"}\n'],
-    ['a row with no usable image', row(A, 'x;id')],
-    ['an instance twice', row(A, 'ns/one') + row(A, 'ns/one')],
-    ['a last line that is cut short', row(A, 'ns/one').trimEnd()],
-  ])('refuses a rows file with %s', (_name, rows) => {
-    expect(() => pinImages(rows, `ns/one ns/one@${D1}`)).toThrow(/rows? /);
+    ['no row', '', 'the rows file has no row, or is cut short'],
+    [
+      'a last line that is cut short',
+      (row(A, 'ns/one') + row(B, 'ns/one')).trimEnd(),
+      'the rows file has no row, or is cut short',
+    ],
+    ['a row that is not JSON', '{oops\n', 'row 1: not a row as score-rows writes one'],
+    ['a row that is null', 'null\n', 'row 1: not a row as score-rows writes one'],
+    ['a row with no id', '{"image_name":"ns/one"}\n', 'row 1: not a row as score-rows writes one'],
+    ['a row whose image name is not plain', row(A, 'x;id'), 'row 1: not a row as score-rows writes one'],
+    ['an instance twice', row(A, 'ns/one') + row(A, 'ns/one'), 'row 2: not a row as score-rows writes one'],
+  ])('refuses a rows file with %s', (_name, rows, message) => {
+    expect(() => pinImages(rows, `ns/one ns/one@${D1}`)).toThrow(new Error(message));
+  });
+
+  it('refuses a row whose id is not an instance id', () => {
+    expect(() => pinImages(row('../x', 'ns/one'), `ns/one ns/one@${D1}`)).toThrow(/instance id/);
+  });
+
+  it('takes the same digest given twice as one', () => {
+    expect(pinOne('ns/one', `ns/one ns/one@${D1} docker.io/ns/one@${D1}`)).toBe(`ns/one@${D1}`);
   });
 });
 
@@ -189,6 +207,11 @@ describe('runScorePinCli', () => {
     ],
     ['a record that is not JSON', { '/lap/rows-record.json': '{oops' }, /rows record/],
     ['a record that is not an object', { '/lap/rows-record.json': 'null' }, /rows record/],
+    [
+      'a record whose fingerprint is not one',
+      { '/lap/rows-record.json': '{"rowsSha256":"ab"}' },
+      /rows record/,
+    ],
     ['a record with no fingerprint', { '/lap/rows-record.json': '{}' }, /rows record/],
     [
       'digests that are not UTF-8',

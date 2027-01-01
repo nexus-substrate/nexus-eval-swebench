@@ -70,7 +70,8 @@ node ~/nexus-eval-swebench/dist/ablation-score-rows-main.js \
 
 It refuses rows whose fingerprint is not the one the pick recorded, so the rows
 are the ones the pick was made from and not a later state of the dataset. It
-writes `rows.jsonl` with the picked rows, whole, and `rows-record.json`, and
+writes `rows.jsonl` with the picked rows, whole, `images.txt` with the names of
+their images, and `rows-record.json`, and
 leaves out, with a reason:
 
 - a row with no `install_config`: the tool then takes the row's settings
@@ -102,39 +103,58 @@ single quotes.
 
 `rows.jsonl` holds the fix and the tests. It goes to the scoring machine only.
 Keep it and the full rows file out of reach of any agent session on the laptop,
-and delete `rows.jsonl` there when scoring is over.
+and delete it and the pinned copy from S4 there when scoring is over.
 
 Passing these does not make a row safe. Its commands run as root in the
 container, so a row is trusted as much as its image.
 
 ## S4. Fetch the images, then pin their digests
 
-With the network still open and **no patch on the machine yet**, copy
-`images.txt` from `~/ablation/pilot-rows/` to the machine, after reading the
-names in it. Only that file goes to the machine in this step, not the rows, and
-no container is started: pulling fetches an image and runs nothing from it. In
-the machine (untried, like every command here that is run there):
+With the network still open and **no patch on the machine yet**, read the names
+in `~/ablation/pilot-rows/images.txt`. They are text from the dataset, and the
+machine will connect to whatever host they name, the local network included. So
+hold them to the one source you expect first; this must print nothing:
 
 ```sh
-while IFS= read -r name; do docker pull "$name" || break; done < images.txt
-while IFS= read -r name; do
-  printf '%s %s\n' "$name" "$(docker image inspect --format '{{join .RepoDigests " "}}' "$name")"
-done < images.txt > digests.txt
+grep -vE '^(docker\.io/)?<the namespace you expect>/' ~/ablation/pilot-rows/images.txt
 ```
+
+Then copy that file, and not the rows, to the machine. No container is started
+in this step, but pulling still has the container engine unpack a stranger's
+image as root, so bring the engine up to date first. In the machine (tried with
+a stand-in for `docker` only):
+
+```sh
+(
+  set -e
+  rm -f digests.txt digests.part
+  while IFS= read -r name; do
+    docker pull "$name" </dev/null
+    digests=$(docker image inspect --format '{{join .RepoDigests " "}}' "$name" </dev/null)
+    printf '%s %s\n' "$name" "$digests" >> digests.part
+  done < images.txt
+  mv digests.part digests.txt
+)
+```
+
+It stops at the first image that fails, and then leaves no `digests.txt`.
 
 Bring `digests.txt` out as a plain file, and pin the images on the laptop:
 
 ```sh
 node ~/nexus-eval-swebench/dist/ablation-score-pin-main.js \
   --rows ~/ablation/pilot-rows/rows.jsonl --rows-record ~/ablation/pilot-rows/rows-record.json \
-  --digests ~/ablation/digests.txt --out ~/ablation/pilot-pinned
+  --digests ~/ablation/digests.txt --out ~/ablation/pilot-pinned-1
 ```
 
 It writes the same rows with each image name changed to the same repository at
 the digest it was fetched at, so every later run asks for exactly that image.
 It refuses a digest of another repository, and an image with no digest or with
-two. It has been run on made-up files only. **From here on, the rows file is
-`~/ablation/pilot-pinned/rows.jsonl`.** An image that cannot be fetched stops
+two. It cannot tell whether a digest is the one the tag stood for: whoever can
+alter `digests.txt` can name an old build of the same repository, so that file is
+trusted as much as the machine it came from. It has been run on made-up files only. **From here on, the rows file is
+`~/ablation/pilot-pinned-1/rows.jsonl`.** It holds the fix and the tests as the
+first one does, and goes to the scoring machine only. An image that cannot be fetched stops
 this step: its task has to be left out of the pick, or the image found.
 
 **Not known:** whether the container engine's Python library finds an image by
@@ -203,7 +223,7 @@ patch is scored, so that no verdict can influence the list:
 ```sh
 node ~/nexus-eval-swebench/dist/ablation-score-usable-main.js \
   --run-dir "$dest" --run-id gold-<date>-1 --timeout 1800 \
-  --rows ~/ablation/pilot-pinned/rows.jsonl \
+  --rows ~/ablation/pilot-pinned-1/rows.jsonl \
   --rows-record ~/ablation/pilot-rows/rows-record.json --out ~/ablation/pilot-usable-1
 ```
 
@@ -259,7 +279,8 @@ change the images, the tool or the rows file under the next arm, and could make
 any check run inside the machine say what it liked.
 
 If an image's digest has changed since S4, stop: revert to `clean`, and only
-then open the network, fetch, close it, take a new `clean` and do S6 again. Then
+then open the network, do all of S4 again with a new output directory, close the
+network, take a new `clean` and do S6 again with the newly pinned rows. Then
 score every arm again, those already scored included, as under "Scoring again"
 in S8: their verdicts were made on other images.
 
