@@ -236,6 +236,8 @@ const PIPE_GRACE_MS = 1000;
  *
  * The outcome comes back on a pipe only the child holds, with a token the
  * parent made for this run, so that nothing the pipeline starts can write it.
+ * A process of the same user that can read the child's memory gets both the
+ * token and the pipe. Only the caller's isolation stops that.
  */
 function runChild(run: ChildRun): Promise<ChildResult> {
   return new Promise((resolve) => {
@@ -296,6 +298,8 @@ function runChild(run: ChildRun): Promise<ChildResult> {
     child.on('error', () => finish('failed'));
     // `exit`, not `close`: something the child left behind may hold its error output open.
     child.on('exit', (code) => {
+      // The run is over; a time limit reached while the pipe drains must not relabel it.
+      clearTimeout(timer);
       // Anything the child started and left behind is stopped with it.
       killGroup(pid);
       const result: ChildEnd = code === 0 ? 'exited' : 'failed';
