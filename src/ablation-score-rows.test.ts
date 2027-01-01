@@ -283,6 +283,9 @@ describe('runScoreRowsCli', () => {
     expect(w.dirs).toEqual(['/lap/scoring-rows']);
     const rows = w.files.get('/lap/scoring-rows/rows.jsonl') ?? '';
     expect(rows).toBe(jsonl([row('a__a-1'), row('c__c-3')]));
+    expect(w.files.get('/lap/scoring-rows/images.txt')).toBe(
+      'registry.example/ns/a__a-1:latest\nregistry.example/ns/c__c-3:latest\n',
+    );
     expect(JSON.parse(w.files.get('/lap/scoring-rows/rows-record.json') ?? '{}')).toEqual({
       sourceRowsSha256: sha(ROWS),
       rowsSha256: sha(rows),

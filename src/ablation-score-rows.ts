@@ -74,7 +74,7 @@ const IMAGE_NAME = new RegExp(
     '(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[0-9a-f]{64})?$',
 );
 
-function isImageName(value: unknown): value is string {
+export function isImageName(value: unknown): value is string {
   return typeof value === 'string' && value.length <= MAX_IMAGE_NAME_CHARS && IMAGE_NAME.test(value);
 }
 
@@ -121,7 +121,7 @@ function refusalOf(row: TaskRow): RowRefusal | undefined {
  * also breaks lines at characters JSON leaves as they are (U+0085, U+2028,
  * U+2029), and one of them in a patch would make the whole file unreadable.
  */
-const asciiLine = (row: TaskRow): string =>
+export const asciiLine = (row: TaskRow): string =>
   `${JSON.stringify(row).replace(
     /[\u007f-\uffff]/g,
     (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`,
@@ -188,7 +188,8 @@ Usage:
   --out <new dir>      Where to write. It must not exist yet.
   --help
 
-Writes rows.jsonl (the picked rows, whole) and rows-record.json.
+Writes rows.jsonl (the picked rows, whole), images.txt (the image names, each once) and
+rows-record.json.
 A row is left out, with a reason, when it has no install settings, has no usable test command or
 Python version, asks for a Linux capability (or has container settings that are not in form), names
 no image in plain form, or would have the evaluation tool fetch a file itself. A row that is kept is not
@@ -276,6 +277,10 @@ export async function runScoreRowsCli(args: readonly string[], deps: ScoreRowsDe
   await deps.makeNewDir(plan.out);
   try {
     await deps.writeNew(join(plan.out, 'rows.jsonl'), built.rows);
+    await deps.writeNew(
+      join(plan.out, 'images.txt'),
+      [...new Set(built.images.map(({ imageName }) => imageName))].map((name) => `${name}\n`).join(''),
+    );
     await deps.writeNew(join(plan.out, 'rows-record.json'), `${JSON.stringify(record, null, 2)}\n`);
   } catch (error) {
     throw new Error('writing failed: --out is incomplete; remove it before another try', { cause: error });

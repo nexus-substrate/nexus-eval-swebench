@@ -180,8 +180,9 @@ first run or a resumed one.
    `nexus-eval-ablation-score-rows`, run on made-up rows only: it ties the rows
    to the pick by the fingerprint of the rows file the pick recorded, and makes
    the refusals above, with a row that has no `install_config`, or no usable test command or
-   Python version in it, refused too. The
-   digest rewrite, and the comparison after it, are not built.
+   Python version in it, refused too. `nexus-eval-ablation-score-pin`
+   makes the digest rewrite, also run on made-up files only, and changes nothing
+   else in a row.
 4. **Fetch first, then close the network.** The images are fetched before any
    patch is on the scoring machine; then its outbound traffic is refused (not
    silently dropped, which would leave the tool waiting) from outside it, on

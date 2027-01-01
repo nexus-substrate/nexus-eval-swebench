@@ -107,20 +107,42 @@ and delete `rows.jsonl` there when scoring is over.
 Passing these does not make a row safe. Its commands run as root in the
 container, so a row is trusted as much as its image.
 
-## S4. Fetch the images, then record their digests — partly not built
+## S4. Fetch the images, then pin their digests
 
-With the network still open and **no patch on the machine yet**, pull each
-row's image by the name in the row. Only the image names go to the machine in
-this step, not the rows file, and no container is started: pulling fetches an
-image and runs nothing from it. Record the digest each name resolved to,
-beside the name. Then rewrite the row's `image_name` in the rows file to the
-same repository at that digest, so every later run asks for exactly that image.
+With the network still open and **no patch on the machine yet**, copy
+`images.txt` from `~/ablation/pilot-rows/` to the machine, after reading the
+names in it. Only that file goes to the machine in this step, not the rows, and
+no container is started: pulling fetches an image and runs nothing from it. In
+the machine (untried, like every command here that is run there):
 
-**Not built:** the command that does the rewrite. **Not known:** whether the
-container engine's Python library accepts a name with a digest where the tool
-uses it. That is found out in S6, with the network closed, since trying it
-means running a row's commands; if it does not, this plan needs changing before
-anything is scored.
+```sh
+while IFS= read -r name; do docker pull "$name" || break; done < images.txt
+while IFS= read -r name; do
+  printf '%s %s\n' "$name" "$(docker image inspect --format '{{join .RepoDigests " "}}' "$name")"
+done < images.txt > digests.txt
+```
+
+Bring `digests.txt` out as a plain file, and pin the images on the laptop:
+
+```sh
+node ~/nexus-eval-swebench/dist/ablation-score-pin-main.js \
+  --rows ~/ablation/pilot-rows/rows.jsonl --rows-record ~/ablation/pilot-rows/rows-record.json \
+  --digests ~/ablation/digests.txt --out ~/ablation/pilot-pinned
+```
+
+It writes the same rows with each image name changed to the same repository at
+the digest it was fetched at, so every later run asks for exactly that image.
+It refuses a digest of another repository, and an image with no digest or with
+two. It has been run on made-up files only. **From here on, the rows file is
+`~/ablation/pilot-pinned/rows.jsonl`.** An image that cannot be fetched stops
+this step: its task has to be left out of the pick, or the image found.
+
+**Not known:** whether the container engine's Python library finds an image by
+a name with a digest, as the tool asks for it. Read in the source, the tool
+looks for the image on the machine first and pulls only when it is not there.
+That is found out in S6, with the network closed, since trying it means running
+a row's commands; if it does not, this plan needs changing before anything is
+scored.
 
 A digest fixes which image runs, not who built it. The first digest is taken on
 trust from a tag.
@@ -148,7 +170,7 @@ images fetched, network closed, no rows file and no patch on it.
 
 ## S6. Prove the setup on the reference fix
 
-Only now copy the rows file to the machine. From a new, empty working directory
+Only now copy the pinned rows file from S4 to the machine. From a new, empty working directory
 under a fixed path, `/srv/scoring/runs/<run id>`:
 
 ```sh
@@ -181,7 +203,7 @@ patch is scored, so that no verdict can influence the list:
 ```sh
 node ~/nexus-eval-swebench/dist/ablation-score-usable-main.js \
   --run-dir "$dest" --run-id gold-<date>-1 --timeout 1800 \
-  --rows <your copy of the rows file the run was given> \
+  --rows ~/ablation/pilot-pinned/rows.jsonl \
   --rows-record ~/ablation/pilot-rows/rows-record.json --out ~/ablation/pilot-usable-1
 ```
 
