@@ -112,6 +112,11 @@ describe('rebuildFromOutcomes', () => {
         /well-formed/,
       ],
       [
+        'a patch with a second half alone',
+        good.replace('"model_patch":"p"', '"model_patch":"x\\udc00"'),
+        /well-formed/,
+      ],
+      [
         'no prediction',
         `${JSON.stringify({ record: { instanceId: 'a__a-1', arm: 'full' } })}\n`,
         /no prediction/,
@@ -127,6 +132,11 @@ describe('rebuildFromOutcomes', () => {
       expect(recordsOf(out), name).toHaveLength(1);
       expect(recordsOf(out)[0]?.['preScore'], name).toBe('unscored');
     }
+  });
+
+  it('scores a patch with characters of two units', () => {
+    const out = rebuild(line('a__a-1', 'full', 'ok \u{1F600} ok'));
+    expect(state(out, 'a__a-1', 'full')?.state).toBe('to_score');
   });
 
   it('scores a patch of exactly the size limit', () => {
