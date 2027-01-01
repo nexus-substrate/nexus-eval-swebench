@@ -19,13 +19,13 @@
  * entry.
  */
 
-import type { DevPipelineResult } from "nexus-agents";
+import type { DevPipelineResult } from 'nexus-agents';
 
-import type { Arm, ArmId, StubbedStage } from "./arms.js";
-import type { SweBenchPrediction } from "./types.js";
+import type { Arm, ArmId, StubbedStage } from './arms.js';
+import type { SweBenchPrediction } from './types.js';
 
 /** A value the harness could not measure. Never read it as zero. */
-export const UNMEASURED = "unmeasured";
+export const UNMEASURED = 'unmeasured';
 export type Unmeasured = typeof UNMEASURED;
 
 /** Patches above this size are dropped whole, and the record says so. */
@@ -42,13 +42,7 @@ export const MAX_PATCH_BYTES = 1024 * 1024;
  * - `error`: the pipeline threw and returned nothing.
  */
 export type PatchStatus =
-  | "changes"
-  | "no_changes"
-  | "tampered"
-  | "oversize"
-  | "base_mismatch"
-  | "none"
-  | "error";
+  'changes' | 'no_changes' | 'tampered' | 'oversize' | 'base_mismatch' | 'none' | 'error';
 
 /**
  * - `approved`: a real panel approved the plan in this run.
@@ -56,20 +50,24 @@ export type PatchStatus =
  * - `empty`, `no_quorum`, `unapproved`: what the pipeline reported.
  * - `unmeasured`: the result does not show a vote in this run.
  */
-export type PlanStatus =
-  "approved" | "stubbed" | "empty" | "no_quorum" | "unapproved" | Unmeasured;
+export type PlanStatus = 'approved' | 'stubbed' | 'empty' | 'no_quorum' | 'unapproved' | Unmeasured;
 
-export type TaskCounts = Readonly<
-  Record<DevPipelineResult["tasks"][number]["status"], number>
->;
+/** `prepare`: the checkout could not be made. `pipeline`: the pipeline threw. */
+export type ErrorStage = 'none' | 'prepare' | 'pipeline';
+
+export type TaskCounts = Readonly<Record<DevPipelineResult['tasks'][number]['status'], number>>;
 
 export interface AblationRecord {
   readonly instanceId: string;
   readonly arm: ArmId;
   /** Stages replaced by a stub in this arm. A stubbed stage did not run. */
   readonly stubbed: readonly StubbedStage[];
-  /** True when the pipeline threw and returned no result. */
+  /** True when the checkout or the pipeline threw and there is no result. */
   readonly pipelineThrew: boolean;
+  /** Where it threw. A category only; the error text is never kept. */
+  readonly errorStage: ErrorStage;
+  /** Whether the scratch checkout was removed. Set by the runner. */
+  readonly checkoutRemoved: boolean | Unmeasured;
   /**
    * What the pipeline said about its own run. Not the SWE-bench verdict. In an
    * arm with a stubbed review it rests on that stub.
@@ -84,14 +82,14 @@ export interface AblationRecord {
   readonly securityRan: boolean | Unmeasured;
   /** Present only when the scan ran and the capture was not tampered with. */
   readonly securityPassed?: boolean;
-  readonly acceptanceBinding: "host-owned" | Unmeasured;
+  readonly acceptanceBinding: 'host-owned' | Unmeasured;
   readonly patchStatus: PatchStatus;
   /** Size of the captured diff, including one dropped as oversize. */
   readonly patchBytes: number;
   /** The commit the diff is against. The caller checks it against the instance's base commit. */
   readonly baseSha: string | Unmeasured;
-  readonly isolationMode: "os-sandbox" | "best-effort" | Unmeasured;
-  readonly dependencies: "none" | "installed" | "failed" | Unmeasured;
+  readonly isolationMode: 'os-sandbox' | 'best-effort' | Unmeasured;
+  readonly dependencies: 'none' | 'installed' | 'failed' | Unmeasured;
   readonly warningCount: number;
   readonly modelCalls: Unmeasured;
   readonly tokens: Unmeasured;
@@ -107,7 +105,7 @@ export interface AblationOutcome {
 
 interface RunIdentity {
   readonly instanceId: string;
-  readonly arm: Pick<Arm, "id" | "stubbed">;
+  readonly arm: Pick<Arm, 'id' | 'stubbed'>;
   readonly durationMs: number;
 }
 
@@ -124,10 +122,8 @@ const INSTANCE_ID = /^[A-Za-z0-9_.-]+$/;
 
 /** The id becomes a file name in the evaluation's logs, so it is checked here. */
 export function assertInstanceId(instanceId: string): void {
-  if (!INSTANCE_ID.test(instanceId) || instanceId.startsWith(".")) {
-    throw new Error(
-      'instance id must be letters, digits, "_", "." or "-", and must not start with "."',
-    );
+  if (!INSTANCE_ID.test(instanceId) || instanceId.startsWith('.')) {
+    throw new Error('instance id must be letters, digits, "_", "." or "-", and must not start with "."');
   }
 }
 
@@ -137,28 +133,24 @@ function patchOf(result: DevPipelineResult): {
   bytes: number;
 } {
   const changes = result.changes;
-  if (changes === undefined) return { status: "none", diff: "", bytes: 0 };
+  if (changes === undefined) return { status: 'none', diff: '', bytes: 0 };
   // A tampered capture is not trusted as a patch, whatever text it carries.
-  if (changes.status !== "changes")
-    return { status: changes.status, diff: "", bytes: 0 };
-  const bytes = Buffer.byteLength(changes.diff, "utf8");
+  if (changes.status !== 'changes') return { status: changes.status, diff: '', bytes: 0 };
+  const bytes = Buffer.byteLength(changes.diff, 'utf8');
   // A cut patch would be a different patch, so an oversize one is dropped whole.
-  if (bytes > MAX_PATCH_BYTES) return { status: "oversize", diff: "", bytes };
-  return { status: "changes", diff: changes.diff, bytes };
+  if (bytes > MAX_PATCH_BYTES) return { status: 'oversize', diff: '', bytes };
+  return { status: 'changes', diff: changes.diff, bytes };
 }
 
-function planStatusOf(
-  result: DevPipelineResult,
-  voteStubbed: boolean,
-): PlanStatus {
+function planStatusOf(result: DevPipelineResult, voteStubbed: boolean): PlanStatus {
   if (result.planStatus !== undefined) return result.planStatus;
-  if (voteStubbed) return "stubbed";
+  if (voteStubbed) return 'stubbed';
   // No vote round or no plan: the run stopped early or resumed a stored plan.
-  if (result.voteIterations < 1 || result.plan === "") return UNMEASURED;
-  return "approved";
+  if (result.voteIterations < 1 || result.plan === '') return UNMEASURED;
+  return 'approved';
 }
 
-function countTasks(tasks: DevPipelineResult["tasks"]): TaskCounts {
+function countTasks(tasks: DevPipelineResult['tasks']): TaskCounts {
   const counts = {
     pending: 0,
     in_progress: 0,
@@ -170,11 +162,7 @@ function countTasks(tasks: DevPipelineResult["tasks"]): TaskCounts {
   return counts;
 }
 
-function prediction(
-  instanceId: string,
-  arm: ArmId,
-  patch: string,
-): SweBenchPrediction {
+function prediction(instanceId: string, arm: ArmId, patch: string): SweBenchPrediction {
   return {
     instance_id: instanceId,
     model_name_or_path: armModelName(arm),
@@ -187,27 +175,23 @@ export function buildAblationOutcome(input: RecordInput): AblationOutcome {
   assertInstanceId(instanceId);
   const patch = patchOf(result);
   const stubbed = [...arm.stubbed];
-  const tampered = patch.status === "tampered";
+  const tampered = patch.status === 'tampered';
   const securityRan = result.securityRan ?? UNMEASURED;
   const record: AblationRecord = {
     instanceId,
     arm: arm.id,
     stubbed,
     pipelineThrew: false,
+    errorStage: 'none',
+    checkoutRemoved: UNMEASURED,
     // A run whose capture was tampered with does not get to report success.
     pipelineSelfReportedCompleted: tampered ? false : result.completed,
-    planStatus: planStatusOf(result, stubbed.includes("vote")),
-    voteIterations: stubbed.includes("vote")
-      ? UNMEASURED
-      : result.voteIterations,
-    qaIterations: stubbed.includes("qaReview")
-      ? UNMEASURED
-      : result.qaIterations,
+    planStatus: planStatusOf(result, stubbed.includes('vote')),
+    voteIterations: stubbed.includes('vote') ? UNMEASURED : result.voteIterations,
+    qaIterations: stubbed.includes('qaReview') ? UNMEASURED : result.qaIterations,
     taskCounts: countTasks(result.tasks),
     securityRan,
-    ...(securityRan === true && !tampered
-      ? { securityPassed: result.securityPassed }
-      : {}),
+    ...(securityRan === true && !tampered ? { securityPassed: result.securityPassed } : {}),
     acceptanceBinding: result.acceptance?.binding ?? UNMEASURED,
     patchStatus: patch.status,
     patchBytes: patch.bytes,
@@ -228,7 +212,9 @@ export function buildAblationOutcome(input: RecordInput): AblationOutcome {
  * prediction, an empty one, so it is scored as not resolved and not left out.
  * The error text is not kept: it can carry host paths.
  */
-export function buildErroredOutcome(input: RunIdentity): AblationOutcome {
+export function buildErroredOutcome(
+  input: RunIdentity & { readonly stage?: 'prepare' | 'pipeline' },
+): AblationOutcome {
   const { instanceId, arm, durationMs } = input;
   assertInstanceId(instanceId);
   const record: AblationRecord = {
@@ -236,6 +222,8 @@ export function buildErroredOutcome(input: RunIdentity): AblationOutcome {
     arm: arm.id,
     stubbed: [...arm.stubbed],
     pipelineThrew: true,
+    errorStage: input.stage ?? 'pipeline',
+    checkoutRemoved: UNMEASURED,
     pipelineSelfReportedCompleted: UNMEASURED,
     planStatus: UNMEASURED,
     voteIterations: UNMEASURED,
@@ -243,7 +231,7 @@ export function buildErroredOutcome(input: RunIdentity): AblationOutcome {
     taskCounts: UNMEASURED,
     securityRan: UNMEASURED,
     acceptanceBinding: UNMEASURED,
-    patchStatus: "error",
+    patchStatus: 'error',
     patchBytes: 0,
     baseSha: UNMEASURED,
     isolationMode: UNMEASURED,
@@ -254,7 +242,7 @@ export function buildErroredOutcome(input: RunIdentity): AblationOutcome {
     resolved: UNMEASURED,
     durationMs,
   };
-  return { prediction: prediction(instanceId, arm.id, ""), record };
+  return { prediction: prediction(instanceId, arm.id, ''), record };
 }
 
 // JSON allows these raw, but some line readers split on them.
@@ -263,19 +251,17 @@ const LINE_BREAKERS = /[\u0085\u2028\u2029]/g;
 function jsonLine(value: unknown): string {
   const json = JSON.stringify(value).replace(
     LINE_BREAKERS,
-    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
   );
   return `${json}\n`;
 }
 
 /** One JSON object per line, the shape the SWE-bench evaluation reads. */
-export function toPredictionsJsonl(
-  outcomes: readonly AblationOutcome[],
-): string {
-  return outcomes.map((o) => jsonLine(o.prediction)).join("");
+export function toPredictionsJsonl(outcomes: readonly AblationOutcome[]): string {
+  return outcomes.map((o) => jsonLine(o.prediction)).join('');
 }
 
 /** One record per line, in the same order as the predictions. */
 export function toRecordsJsonl(outcomes: readonly AblationOutcome[]): string {
-  return outcomes.map((o) => jsonLine(o.record)).join("");
+  return outcomes.map((o) => jsonLine(o.record)).join('');
 }
