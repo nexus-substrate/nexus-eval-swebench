@@ -106,8 +106,12 @@ export interface AblationRecord {
    */
   readonly homeSupplied: boolean | Unmeasured;
   /**
-   * Whether the run's error output was kept in the log directory. False when a
-   * log directory was named and the file could not be written. Set by the process runner.
+   * Whether the run's error output was written to the log directory: true when
+   * the file was opened and closed with no write error (a log cut at its size
+   * limit counts), false when it could not be written. Unmeasured when no log
+   * directory was named, when the run ended before a child started, or when
+   * the log had not closed in time. It says nothing of the file afterwards.
+   * Set by the process runner.
    */
   readonly logKept: boolean | Unmeasured;
   /**

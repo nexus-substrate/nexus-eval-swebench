@@ -432,6 +432,12 @@ export async function runAblationCli(args: readonly string[], deps: AblationCliD
   );
   // For the operator to note somewhere the runs cannot reach.
   deps.write(`outcomes sha256: ${summary.outcomesSha256}\n`);
+  if (summary.outcomesTampered) {
+    deps.write(
+      'THE OUTCOMES FILE WAS CHANGED DURING THE RUN by something other than this command. Do not use it.\n',
+    );
+    return 4;
+  }
   return summary.cancelled ? 130 : 0;
 }
 

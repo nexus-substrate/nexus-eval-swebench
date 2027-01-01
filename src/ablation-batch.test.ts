@@ -293,6 +293,7 @@ describe('runBatch', () => {
     it('is returned for the file as the call left it', async () => {
       const summary = await runBatch({ instances: [A, B], arms: ['full'], runOne: fakeRun(), outDir });
       expect(summary.outcomesSha256).toBe(sha(readFileSync(join(outDir, 'outcomes.jsonl'))));
+      expect(summary.outcomesTampered).toBe(false);
     });
 
     it('is that of nothing when the batch was cancelled before any run', async () => {
@@ -334,9 +335,74 @@ describe('runBatch', () => {
           outDir,
           expectOutcomesSha256: first.outcomesSha256,
         }),
-      ).rejects.toThrow(/does not have the expected fingerprint/);
+      ).rejects.toThrow(/has fingerprint [0-9a-f]{64}, not the expected one/);
       expect(runOne).not.toHaveBeenCalled();
       expect(existsSync(join(outDir, 'lock'))).toBe(false);
+    });
+
+    it('checks the expected one against the file as found, before a cut-short line is dropped', async () => {
+      const first = await runBatch({ instances: [A], arms: ['full'], runOne: fakeRun(), outDir });
+      const file = join(outDir, 'outcomes.jsonl');
+      writeFileSync(file, `${readFileSync(file, 'utf8')}{"cut":`);
+      await expect(
+        runBatch({
+          instances: [A],
+          arms: ['full'],
+          runOne: fakeRun(),
+          outDir,
+          expectOutcomesSha256: first.outcomesSha256,
+        }),
+      ).rejects.toThrow(/not the expected one/);
+      // Nothing was cut from the file by the refused call.
+      expect(readFileSync(file, 'utf8').endsWith('{"cut":')).toBe(true);
+    });
+
+    it('says so when a run changed an earlier line while the batch was going', async () => {
+      const file = join(outDir, 'outcomes.jsonl');
+      const runOne = vi.fn<RunOne>(async (input) => {
+        if (input.instance.instanceId === B.instanceId) {
+          writeFileSync(file, readFileSync(file, 'utf8').replace('patch full a__a-1', 'forged     a__a-1'));
+        }
+        return fakeRun()(input);
+      });
+      const summary = await runBatch({ instances: [A, B], arms: ['full'], runOne, outDir });
+      expect(summary.outcomesTampered).toBe(true);
+      expect(summary.outcomesSha256).not.toBe(sha(readFileSync(file)));
+    });
+
+    it('covers the lines an earlier call wrote as well as its own', async () => {
+      const stop = new AbortController();
+      const first = vi.fn<RunOne>((input) => {
+        if (input.instance.instanceId === B.instanceId) {
+          stop.abort();
+          return Promise.reject(new Error('cancelled'));
+        }
+        return fakeRun()(input);
+      });
+      const cut = await runBatch({
+        instances: [A, B],
+        arms: ['full'],
+        runOne: first,
+        outDir,
+        signal: stop.signal,
+      });
+      expect(cut).toMatchObject({ ran: 1, cancelled: true, outcomesTampered: false });
+      const summary = await runBatch({ instances: [A, B], arms: ['full'], runOne: fakeRun(), outDir });
+      expect(summary).toMatchObject({ ran: 1, skipped: 1, outcomesTampered: false });
+      expect(summary.outcomesSha256).toBe(sha(readFileSync(join(outDir, 'outcomes.jsonl'))));
+    });
+
+    it('gives the fingerprint with the fault when a call fails', async () => {
+      const runOne = vi.fn<RunOne>(async (input) => {
+        if (input.instance.instanceId === B.instanceId) throw new Error('the harness broke');
+        return fakeRun()(input);
+      });
+      const failed = await runBatch({ instances: [A, B], arms: ['full'], runOne, outDir }).catch(
+        (error: unknown) => error as Error,
+      );
+      expect(failed).toBeInstanceOf(Error);
+      const file = readFileSync(join(outDir, 'outcomes.jsonl'));
+      expect((failed as Error).message).toBe(`the harness broke; outcomes sha256: ${sha(file)}`);
     });
 
     it('refuses to go on when the file is gone', async () => {
@@ -350,7 +416,7 @@ describe('runBatch', () => {
           outDir,
           expectOutcomesSha256: first.outcomesSha256,
         }),
-      ).rejects.toThrow(/expected fingerprint/);
+      ).rejects.toThrow(/not the expected one/);
     });
   });
 

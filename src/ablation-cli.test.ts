@@ -57,7 +57,13 @@ function deps(over: Partial<AblationCliDeps> = {}): { deps: AblationCliDeps; see
       },
       runBatch: (input) => {
         seen.batches.push(input);
-        return Promise.resolve({ ran: 4, skipped: 0, cancelled: false, outcomesSha256: 'f'.repeat(64) });
+        return Promise.resolve({
+          ran: 4,
+          skipped: 0,
+          cancelled: false,
+          outcomesSha256: 'f'.repeat(64),
+          outcomesTampered: false,
+        });
       },
       write: (text) => {
         seen.output += text;
@@ -287,6 +293,21 @@ describe('runAblationCli', () => {
     expect(seen.output).toContain(`outcomes sha256: ${'f'.repeat(64)}\n`);
   });
 
+  it('ends with its own exit code and a plain warning when the outcomes file was changed during the run', async () => {
+    const { deps: d, seen } = deps({
+      runBatch: () =>
+        Promise.resolve({
+          ran: 4,
+          skipped: 0,
+          cancelled: false,
+          outcomesSha256: 'f'.repeat(64),
+          outcomesTampered: true,
+        }),
+    });
+    expect(await runAblationCli([...ARGS, '--confirm-model-calls'], d)).toBe(4);
+    expect(seen.output).toContain('WAS CHANGED DURING THE RUN');
+  });
+
   it('hands an expected fingerprint to the batch', async () => {
     const { deps: d, seen } = deps();
     await runAblationCli([...ARGS, '--expect-outcomes-sha256', 'a'.repeat(64), '--confirm-model-calls'], d);
@@ -468,7 +489,13 @@ describe('runAblationCli', () => {
   it('reports a cancelled batch with its own exit code', async () => {
     const { deps: d } = deps({
       runBatch: () =>
-        Promise.resolve({ ran: 1, skipped: 0, cancelled: true, outcomesSha256: 'f'.repeat(64) }),
+        Promise.resolve({
+          ran: 1,
+          skipped: 0,
+          cancelled: true,
+          outcomesSha256: 'f'.repeat(64),
+          outcomesTampered: false,
+        }),
     });
     expect(await runAblationCli([...ARGS, '--confirm-model-calls'], d)).toBe(130);
   });

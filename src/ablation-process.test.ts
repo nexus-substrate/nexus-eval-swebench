@@ -50,6 +50,20 @@ const withPatch = (record: Record<string, unknown> = {}, patch = 'diff\n'): stri
   written({ patchStatus: 'changes', baseSha: BASE, ...record }, patch);
 
 describe('readOutcome', () => {
+  it("ignores a child's claim about what the parent alone knows", () => {
+    const out = readOutcome(
+      withPatch(
+        { logKept: true, isolation: 'container', homeSupplied: true, disabledClis: ['opencode'] },
+        'x',
+      ),
+      CONTEXT,
+    );
+    expect(out?.record.logKept).toBe(UNMEASURED);
+    expect(out?.record.isolation).toBe(UNMEASURED);
+    expect(out?.record.homeSupplied).toBe(UNMEASURED);
+    expect(out?.record.disabledClis).toBe(UNMEASURED);
+  });
+
   it('accepts a well-formed outcome and sets identity, size and timing itself', () => {
     const out = readOutcome(withPatch({ patchBytes: 1, durationMs: 1 }, 'é€'), CONTEXT);
     expect(out?.prediction).toEqual({
@@ -808,6 +822,17 @@ describe('createProcessRunner', () => {
       })({ instance: INSTANCE, arm: 'full' });
       expect(out.record.errorStage).toBe('none');
       expect(out.record.logKept).toBe(false);
+    });
+
+    it('is recorded for a run that reached its time limit', async () => {
+      const logDir = join(root, 'logs');
+      const out = await runner({
+        logDir,
+        timeoutMs: 300,
+        childEntry: child('process.stderr.write("still going\\n"); setTimeout(() => {}, 60000);'),
+      })({ instance: INSTANCE, arm: 'full' });
+      expect(out.record.errorStage).toBe('timeout');
+      expect(out.record.logKept).toBe(true);
     });
 
     it('is unmeasured when no log directory was named', async () => {

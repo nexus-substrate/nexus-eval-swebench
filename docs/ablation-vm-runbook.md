@@ -192,6 +192,7 @@ cd /opt/harness && sudo git checkout <commit> && sudo npm ci && sudo npm run bui
 sudo mkdir -p /srv/ablation/in /srv/ablation/out /srv/ablation/logs /srv/ablation/work
 sudo chown runner:runner /srv/ablation/out /srv/ablation/logs /srv/ablation/work
 sudo touch /etc/nexus-eval-vm          # the marker `--isolation vm` asks for
+sysctl kernel.yama.ptrace_scope        # must be 1 or more, so a run cannot read the harness's memory
 ```
 
 `<commit>` is a commit of `main` that has the `vm` isolation kind: `29b8579` or
@@ -277,9 +278,14 @@ node /opt/harness/dist/ablation-main.js <the flags of step 6> --confirm-model-ca
 
 - Each of the six runs may take up to an hour for the pipeline, plus up to ten
   minutes for each git command that fetches the repository.
-- It has finished when the last line reads `ran 6, skipped 0`.
+- It has finished when it prints `ran 6, skipped 0` and then a line
+  `outcomes sha256: <hex>`. A warning that the outcomes file was changed during
+  the run (exit code 4) means the results are not to be used.
 - A run's own error output is in `/srv/ablation/logs/`, one file per run.
-- One interrupt cancels cleanly. Starting the same command again resumes.
+- One interrupt cancels cleanly. Starting the same command again resumes. To
+  resume only if the results are untouched, add `--expect-outcomes-sha256 <hex>`
+  with the value of the last call, as hashed on the laptop (step 8). A call
+  that failed gives the value in its error; one that was killed gives none.
 - A run that failed (setup, time limit, refused repository, pipeline error) is
   a result and is not run again on resume; only cancelled runs are. To try a
   failed run again, use a new `--out`.
@@ -301,7 +307,7 @@ ssh -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -i ~/.ssh/abl
   | head -c 500M | tar -xf - -C "$dest" --no-same-owner --no-same-permissions --no-overwrite-dir
 find "$dest" -type f -exec chmod 0600 {} +
 find "$dest" \( ! -type f ! -type d \) -o -name '.*' -o -links +1 -type f   # must print nothing
-sha256sum "$dest/out/pilot/outcomes.jsonl"
+sha256sum "$dest/out/pilot/outcomes.jsonl"   # must equal the `outcomes sha256` line in logs/pilot.out
 virsh destroy ablation && virsh snapshot-revert ablation signed-in
 ```
 

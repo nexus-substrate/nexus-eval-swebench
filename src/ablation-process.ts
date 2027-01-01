@@ -354,15 +354,16 @@ function runChild(run: ChildRun): Promise<ChildResult> {
     });
     pipe?.on('error', () => undefined);
 
-    let logKept: boolean | undefined;
+    // Resolves once the log is known to be written or lost; stays pending when there is none.
+    let closeLog: (() => Promise<boolean | undefined>) | undefined;
     if (run.logDir !== undefined && child.stderr !== null) {
       const file = join(run.logDir, `${run.logName}-${String(pid ?? 0)}.log`);
       const log = createWriteStream(file, { flags: 'wx', mode: 0o600 });
       let written = 0;
-      logKept = true;
       // A log that cannot be written must not stop the run, but the record says so.
-      log.on('error', () => {
-        logKept = false;
+      const written$ = new Promise<boolean>((done) => {
+        log.on('error', () => done(false));
+        log.on('finish', () => done(true));
       });
       child.stderr.on('data', (chunk: Buffer) => {
         if (written >= MAX_LOG_BYTES) return;
@@ -371,6 +372,14 @@ function runChild(run: ChildRun): Promise<ChildResult> {
         log.write(part);
       });
       child.stderr.on('end', () => log.end());
+      closeLog = () => {
+        log.end();
+        // Unknown, not kept, when the log has not closed in time.
+        const late = new Promise<undefined>((done) =>
+          setTimeout(() => done(undefined), PIPE_GRACE_MS).unref(),
+        );
+        return Promise.race([written$, late]);
+      };
     }
 
     let settled = false;
@@ -381,7 +390,10 @@ function runChild(run: ChildRun): Promise<ChildResult> {
       run.signal?.removeEventListener('abort', onAbort);
       if (pid !== undefined) untrack(pid);
       const output = overflow ? '' : Buffer.concat(chunks).toString('utf8');
-      resolve({ end: end ?? result, output: unwrap(output, token), logKept });
+      const done = (logKept: boolean | undefined): void =>
+        resolve({ end: end ?? result, output: unwrap(output, token), logKept });
+      if (closeLog === undefined) done(undefined);
+      else void closeLog().then(done);
     };
     child.on('error', () => finish('failed'));
     // `exit`, not `close`: something the child left behind may hold its error output open.
