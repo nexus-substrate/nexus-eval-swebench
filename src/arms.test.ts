@@ -4,7 +4,10 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { DevPipelineStages, PipelineTask } from 'nexus-agents';
-import { ARM_IDS, buildArm, isArmId } from './arms.js';
+import { ARM_IDS, MEASUREMENT_ONLY, buildAblationArm, isArmId } from './arms.js';
+
+const buildArm = (id: Parameters<typeof buildAblationArm>[0], real: DevPipelineStages) =>
+  buildAblationArm(id, real, MEASUREMENT_ONLY);
 
 const TASK: PipelineTask = { id: 't1', title: 'Fix it', description: 'Fix the bug' } as PipelineTask;
 
@@ -26,7 +29,8 @@ function fakeStages(label = 'real'): DevPipelineStages {
     decompose: vi.fn(() => Promise.resolve([TASK])),
     implement: vi.fn(() => Promise.resolve(`${tag} patch`)),
     qaReview: vi.fn(() => Promise.resolve({ verdict: 'reject' as const, feedback: `${tag} bad`, issues: ['x'] })),
-    securityScan: vi.fn(() => Promise.resolve({ passed: true, findings: [] })),
+    securityScan: vi.fn(() => Promise.resolve({ passed: true, feedback: '' })),
+    qualityGate: vi.fn(() => Promise.resolve({ passed: true, feedback: '' })),
     withWorkspace: vi.fn(() => make(`${tag}+workspace`)),
     withAcceptance: vi.fn(() => make(`${tag}+acceptance`)),
   });
@@ -46,11 +50,24 @@ describe('arm ids', () => {
 });
 
 describe('buildArm', () => {
-  it('full: returns the real stage set untouched and stubs nothing', () => {
+  it('refuses to build an arm without the measurement-only acknowledgement', () => {
+    expect(() => buildAblationArm('minus-vote', fakeStages(), 'yes' as never)).toThrow(/measurement only/);
+  });
+
+  it('full: stubs nothing, and is a copy so the pipeline treats it like the other arms', async () => {
     const real = fakeStages();
     const arm = buildArm('full', real);
-    expect(arm.stages).toBe(real);
     expect(arm.stubbed).toEqual([]);
+    expect(arm.stages).not.toBe(real);
+    await expect(arm.stages.vote('plan', 'research')).resolves.toMatchObject({ kind: 'rejected' });
+    await expect(arm.stages.qaReview(TASK, 'patch')).resolves.toMatchObject({ verdict: 'reject' });
+  });
+
+  it.each(ARM_IDS)('%s: never replaces the security scan or the quality gate', (id) => {
+    const real = fakeStages();
+    const arm = buildArm(id, real);
+    expect(arm.stages.securityScan).toBe(real.securityScan);
+    expect(arm.stages.qualityGate).toBe(real.qualityGate);
   });
 
   it('minus-research: returns an empty context without calling the real stage', async () => {
@@ -70,6 +87,7 @@ describe('buildArm', () => {
     const vote = await arm.stages.vote('plan', 'research');
     expect(vote.kind).toBe('approved');
     expect(vote.voteRecordId).toBeUndefined();
+    expect(vote.proposal).toMatch(/^STUBBED/);
     expect(real.vote).not.toHaveBeenCalled();
     expect(arm.stubbed).toEqual(['vote']);
   });
@@ -100,6 +118,12 @@ describe('buildArm', () => {
     await expect(bound?.qaReview(TASK, 'patch')).resolves.toMatchObject({ verdict: 'pass' });
     // The rebuilt real stages are still used for everything else.
     await expect(bound?.implement(TASK)).resolves.toBe('real+workspace patch');
+  });
+
+  it('minus-research: the stub survives withWorkspace', async () => {
+    const real = fakeStages();
+    const bound = buildArm('minus-research', real).stages.withWorkspace?.({ root: '/scratch' } as never);
+    await expect(bound?.research('task')).resolves.toMatchObject({ text: '' });
   });
 
   it('the stub survives withAcceptance followed by withWorkspace', async () => {

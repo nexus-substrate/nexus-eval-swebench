@@ -6,6 +6,16 @@
  * stubbed review is not a pass: each arm names what it stubbed, and a result
  * built from it must carry that list. No arm here is a shipping configuration.
  *
+ * Every arm, the full one included, is a copy of the real stage set. The
+ * pipeline recognizes its built-in stage set by identity and binds acceptance
+ * requirements only to that. A copy is not recognized, so no arm gets the
+ * binding and acceptance is reported as unmeasured in all of them. That keeps
+ * the arms alike except for the stubbed stage. A run of the shipping
+ * configuration, with the binding, is a separate measurement.
+ *
+ * This module is not exported from the package entry, and `buildAblationArm`
+ * refuses to run without an explicit acknowledgement.
+ *
  * Nothing in this module calls a model.
  *
  * @module arms
@@ -17,7 +27,10 @@ import type { DevPipelineStages } from 'nexus-agents';
 export const ARM_IDS = ['full', 'minus-research', 'minus-vote', 'minus-qa'] as const;
 export type ArmId = (typeof ARM_IDS)[number];
 
-/** A stage this module can replace. */
+/**
+ * A stage this module can replace. `securityScan` and `qualityGate` are never
+ * stubbed: the security scan is measured separately and is not skipped.
+ */
 export type StubbedStage = 'research' | 'vote' | 'qaReview';
 
 export interface Arm {
@@ -47,7 +60,12 @@ const STUBS: Readonly<Record<Exclude<ArmId, 'full'>, Stubs>> = {
   },
   'minus-vote': {
     // No voteRecordId: no vote was held, so there is no record to point at.
-    vote: () => Promise.resolve({ kind: 'approved', approvalPercentage: 0 }),
+    vote: () =>
+      Promise.resolve({
+        kind: 'approved',
+        approvalPercentage: 0,
+        proposal: 'STUBBED: no vote was held (ablation arm minus-vote)',
+      }),
   },
   'minus-qa': {
     qaReview: () =>
@@ -72,9 +90,18 @@ function withStubs(real: DevPipelineStages, stubs: Stubs): DevPipelineStages {
   return stages;
 }
 
-/** Build the stage set for an arm from the real stages. The real set is not changed. */
-export function buildArm(id: ArmId, real: DevPipelineStages): Arm {
-  if (id === 'full') return { id, stages: real, stubbed: [] };
-  const stubs = STUBS[id];
+/** The acknowledgement `buildAblationArm` requires. */
+export const MEASUREMENT_ONLY = 'measurement-only';
+
+/**
+ * Build the stage set for an arm from the real stages. The real set is not
+ * changed. The caller must pass `MEASUREMENT_ONLY`, so that a stubbed vote or
+ * review cannot be wired into a pipeline by accident.
+ */
+export function buildAblationArm(id: ArmId, real: DevPipelineStages, ack: typeof MEASUREMENT_ONLY): Arm {
+  if (ack !== MEASUREMENT_ONLY) {
+    throw new Error('buildAblationArm is for measurement only; pass MEASUREMENT_ONLY to acknowledge');
+  }
+  const stubs: Stubs = id === 'full' ? {} : STUBS[id];
   return { id, stages: withStubs(real, stubs), stubbed: Object.keys(stubs) as StubbedStage[] };
 }
