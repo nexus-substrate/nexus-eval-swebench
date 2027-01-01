@@ -1,7 +1,8 @@
 # Three more ablation arms: a design note
 
-**Status: a plan, with its open choices answered on 2027-01-01 (see the end).
-Nothing here is built and no model has been called.** What this page says about the pipeline was read by review
+**Status: a plan, with two of its three open choices answered on 2027-01-01
+(see the end); the time limit is open. Nothing here is built and no model has
+been called, and nothing here authorises a run or a model call.** What this page says about the pipeline was read by review
 agents in the nexus-agents source on its main branch on 2027-01-01, and in
 `src/arms.ts` and `src/ablation-runner.ts` here. Nothing was run to confirm it.
 
@@ -52,7 +53,7 @@ then for each task `implement(task)` and `qaReview(task, implementation)`.
 - A stubbed plan is reported by the record as stubbed. No stage refuses an empty
   research context or a stubbed vote.
 
-## The unsolved problem: what a one-task arm may write
+## What a one-task arm may write: the choice and the answer
 
 `implement` refuses a task whose write paths are missing, unmeasured or an empty
 list, and makes no call at all for a task that declares it writes nothing. The whole checkout is not accepted as
@@ -69,7 +70,7 @@ measures:
 | One small model call that only names paths                        | The floor is no longer one call, and that call is a piece of decompose                       |
 | Use the real decompose and keep only the first task's paths       | Same objection, and it throws work away                                                      |
 
-The first is the proposal, because it adds no model and changes nothing
+The first was the proposal, because it adds no model and changes nothing
 upstream. The implement stage's check on a path looks only at its
 spelling: a relative path with no empty, `.` or `..` part and none of a few
 characters (backslash, colon, dollar sign, a leading tilde, control characters).
@@ -78,7 +79,8 @@ top-level directory passes and the rule can be built. A top-level entry whose
 name holds one of those characters would make the stage refuse the task; the
 stub has to leave such an entry out and the record has to say it did. The scope each arm was given goes into the record, so a reader can see
 that the floor arm had the wider one. The owner agreed to the first on
-2027-01-01.
+2027-01-01, as "every top-level entry of the checkout"; leaving out an entry
+the path check would refuse is the agent's addition.
 
 ## The arms, given an answer to that
 
@@ -121,10 +123,10 @@ approved plan. Research, plan and vote are real.
 - **Time.** The stage time limit applies to each stage call. `full` gets one
   limit per task and may run several tasks side by side; a one-task arm gets one
   limit for the whole job. The per-instance limit is the same for every arm.
-  The agent's default, which the owner has not ruled on: a one-task arm's
-  stage limit is set to the per-instance limit, so the one call is bounded by
-  the same clock as a whole `full` run and not by the limit `full` gives each of
-  its several tasks. The record says which limit a run had.
+  Whether a one-task arm should have a longer stage limit is not decided. The
+  harness sets no stage limit today, the pipeline caps one at its own guard,
+  and the record does not store the limit a run had; a per-arm limit needs a
+  change here first.
 - **One failure is the whole run.** An implement call that fails or times out
   drops its task. With one task nothing is left, and the security scan and the
   quality gate are skipped. The record already tells a run with no patch from
@@ -170,20 +172,22 @@ Each arm added multiplies the model calls of a batch. With seven arms a task
 costs seven runs. The pilot stays at two arms. The larger run carries `full`,
 `worker-verifier` and `single-shot` first, since those three answer the main
 question, and the one-stage arms only if `full` beats `worker-verifier`. The
-owner agreed to this on 2027-01-01. How many tasks it carries is not decided;
-the agent is to tell the owner the sizes before that run starts.
+owner agreed to this on 2027-01-01. How many tasks it carries is not decided.
+The agent will propose sizes; no run starts without the owner's approval of
+that run.
 
 ## The owner's answers, 2027-01-01
 
-Asked for three decisions, each with the agent's recommendation where it had
-one, the owner wrote "I agree with your recommendation".
+The agent asked for three decisions and gave a recommendation for two. The
+owner wrote "I agree with your recommendation".
 
-1. **What a one-task arm may write:** every top-level entry of the checkout
-   whose name the path check accepts. Agreed.
+1. **What a one-task arm may write:** every top-level entry of the checkout.
+   Agreed. (Leaving out an entry the path check refuses is the agent's addition.)
 2. **Which arms the larger run carries:** `full`, `worker-verifier` and
-   `single-shot` first; the one-stage arms only if `full` beats
-   `worker-verifier`. Agreed.
-3. **Whether a one-task arm gets a longer stage time limit:** the agent had
-   given no recommendation, so the owner's answer does not settle this one. The
-   agent's default is in "Where the arms are not alike" above and is his to
-   overrule.
+   `single-shot` first. Agreed. The agent had added, in an earlier message, that
+   the one-stage arms come only if `full` beats `worker-verifier`; it reads the
+   agreement as covering that too.
+3. **Whether a one-task arm gets a longer stage time limit:** the agent gave no
+   recommendation, so this is not answered. Open until the owner rules.
+
+Nothing in this section authorises a run or a model call.
