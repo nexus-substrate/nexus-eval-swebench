@@ -21,7 +21,7 @@
 
 import type { DevPipelineResult } from 'nexus-agents';
 
-import type { Arm, ArmId, StubbedStage } from './arms.js';
+import type { AnyArmId, OneTaskStubbedStage } from './arms.js';
 import type { SweBenchPrediction } from './types.js';
 
 /** A value the harness could not measure. Never read it as zero. */
@@ -90,11 +90,23 @@ export type Isolation = (typeof ISOLATIONS)[number];
 
 export type TaskCounts = Readonly<Record<DevPipelineResult['tasks'][number]['status'], number>>;
 
+/** How many paths a one-task arm's task was given to write, and how many top-level names were left out. */
+export interface WriteScope {
+  readonly paths: number;
+  readonly leftOut: number;
+}
+
 export interface AblationRecord {
   readonly instanceId: string;
-  readonly arm: ArmId;
+  readonly arm: AnyArmId;
   /** Stages replaced by a stub in this arm. A stubbed stage did not run. */
-  readonly stubbed: readonly StubbedStage[];
+  readonly stubbed: readonly OneTaskStubbedStage[];
+  /**
+   * The write scope a one-task arm was given. Unmeasured for an arm whose tasks
+   * get their paths from the pipeline's own decompose stage, and in a record
+   * written before this field existed, where it is absent.
+   */
+  readonly writeScope: WriteScope | Unmeasured;
   /** True when the checkout or the pipeline threw and there is no result. */
   readonly pipelineThrew: boolean;
   /** Where it threw. A category only; the error text is never kept. */
@@ -164,8 +176,10 @@ export interface AblationOutcome {
 
 interface RunIdentity {
   readonly instanceId: string;
-  readonly arm: Pick<Arm, 'id' | 'stubbed'>;
+  readonly arm: { readonly id: AnyArmId; readonly stubbed: readonly OneTaskStubbedStage[] };
   readonly durationMs: number;
+  /** Set by the side that gave a one-task arm its paths. Left out, the record says unmeasured. */
+  readonly writeScope?: WriteScope;
 }
 
 export interface RecordInput extends RunIdentity {
@@ -173,7 +187,7 @@ export interface RecordInput extends RunIdentity {
 }
 
 /** The name a prediction carries, so one predictions file per arm is traceable. */
-export function armModelName(arm: ArmId): string {
+export function armModelName(arm: AnyArmId): string {
   return `nexus-agents+${arm}`;
 }
 
@@ -223,7 +237,7 @@ function countTasks(tasks: DevPipelineResult['tasks']): TaskCounts {
   return counts;
 }
 
-function prediction(instanceId: string, arm: ArmId, patch: string): SweBenchPrediction {
+function prediction(instanceId: string, arm: AnyArmId, patch: string): SweBenchPrediction {
   return {
     instance_id: instanceId,
     model_name_or_path: armModelName(arm),
@@ -242,6 +256,7 @@ export function buildAblationOutcome(input: RecordInput): AblationOutcome {
     instanceId,
     arm: arm.id,
     stubbed,
+    writeScope: input.writeScope ?? UNMEASURED,
     pipelineThrew: false,
     errorStage: 'none',
     checkoutRemoved: UNMEASURED,
@@ -288,6 +303,7 @@ export function buildErroredOutcome(
     instanceId,
     arm: arm.id,
     stubbed: [...arm.stubbed],
+    writeScope: input.writeScope ?? UNMEASURED,
     pipelineThrew: true,
     errorStage: input.stage ?? 'pipeline',
     checkoutRemoved: UNMEASURED,

@@ -52,9 +52,10 @@ import {
   armModelName,
   assertInstanceId,
   buildErroredOutcome,
+  type WriteScope,
 } from './ablation-record.js';
 import type { RunOptions } from './ablation-runner.js';
-import { type ArmId, stubbedStagesOf } from './arms.js';
+import { type ArmId, isArmId, stubbedStagesOf } from './arms.js';
 import type { SweBenchInstance } from './types.js';
 import type { CliName } from 'nexus-agents';
 
@@ -485,6 +486,8 @@ export interface ReadContext {
   readonly arm: ArmId;
   readonly baseCommit: string;
   readonly durationMs: number;
+  /** The write scope the parent gave the run. Never taken from the child. */
+  readonly writeScope?: WriteScope;
 }
 
 /**
@@ -521,10 +524,15 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
   if (r['pipelineThrew'] !== (errorStage !== 'none')) return undefined;
 
   const securityRan = flag(r['securityRan']);
+  const stubbed = stubbedStagesOf(context.arm);
+  // A stage that was stubbed did not run, whatever the child says of it.
+  const voteStubbed = stubbed.includes('vote');
+  const planStatus = oneOf(r['planStatus'], PLAN_STATUSES) ?? UNMEASURED;
   const record: AblationRecord = {
     instanceId: context.instanceId,
     arm: context.arm,
-    stubbed: stubbedStagesOf(context.arm),
+    stubbed,
+    writeScope: context.writeScope ?? UNMEASURED,
     pipelineThrew: r['pipelineThrew'],
     errorStage,
     checkoutRemoved: UNMEASURED,
@@ -535,9 +543,16 @@ export function readOutcome(text: string, context: ReadContext): AblationOutcome
     disabledClis: UNMEASURED,
     logKept: UNMEASURED,
     pipelineSelfReportedCompleted: flag(r['pipelineSelfReportedCompleted']),
-    planStatus: oneOf(r['planStatus'], PLAN_STATUSES) ?? UNMEASURED,
-    voteIterations: count(r['voteIterations']),
-    qaIterations: count(r['qaIterations']),
+    // With the vote stubbed no plan was approved; without it, a child cannot claim the vote was stubbed.
+    planStatus: voteStubbed
+      ? planStatus === UNMEASURED
+        ? UNMEASURED
+        : 'stubbed'
+      : planStatus === 'stubbed'
+        ? UNMEASURED
+        : planStatus,
+    voteIterations: voteStubbed ? UNMEASURED : count(r['voteIterations']),
+    qaIterations: stubbed.includes('qaReview') ? UNMEASURED : count(r['qaIterations']),
     taskCounts: taskCounts(r['taskCounts']),
     securityRan,
     ...(securityRan === true && typeof r['securityPassed'] === 'boolean'
@@ -615,6 +630,9 @@ export function createProcessRunner(
   return async ({ instance, arm, options, signal }) => {
     const { instanceId, repo, baseCommit, problemStatement } = instance;
     assertInstanceId(instanceId);
+    // The arm names a log file and picks the stubs, so a name from outside the list goes no further.
+    if (typeof arm !== 'string' || !isArmId(arm))
+      throw new Error('a run names an arm this runner does not know');
     const started = now();
     const stamp = (outcome: AblationOutcome, extra: Partial<AblationRecord>): AblationOutcome => ({
       prediction: outcome.prediction,

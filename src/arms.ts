@@ -294,3 +294,15 @@ export function buildOneTaskArm(
   const stubs: Stubs = Object.fromEntries(stubbed.map((stage) => [stage, all[stage]]));
   return { id, stages: withStubs(real, stubs), stubbed, writePaths };
 }
+
+/** Every arm this module can build: the arms a batch can run, and the one-task arms. */
+export type AnyArmId = ArmId | OneTaskArmId;
+
+export function isAnyArmId(value: string): value is AnyArmId {
+  return isArmId(value) || isOneTaskArmId(value);
+}
+
+/** The stages an arm of either kind stubs, without building it. */
+export function anyStubbedStagesOf(id: AnyArmId): readonly OneTaskStubbedStage[] {
+  return isOneTaskArmId(id) ? oneTaskStubbedStagesOf(id) : stubbedStagesOf(id);
+}

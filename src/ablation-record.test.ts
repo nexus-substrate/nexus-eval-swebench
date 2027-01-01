@@ -297,6 +297,54 @@ describe('jsonl writers', () => {
   });
 });
 
+describe('write scope and one-task arms in a record', () => {
+  const oneTask = {
+    id: 'single-shot',
+    stubbed: ['research', 'plan', 'vote', 'decompose', 'qaReview'],
+  } as const;
+
+  it('is unmeasured unless the side that gave the paths says what it gave', () => {
+    const plain = buildAblationOutcome({
+      instanceId: 'a__a-1',
+      arm: { id: 'full', stubbed: [] },
+      result: result(),
+      durationMs: 1,
+    });
+    expect(plain.record.writeScope).toBe(UNMEASURED);
+    expect(
+      buildErroredOutcome({ instanceId: 'a__a-1', arm: { id: 'full', stubbed: [] }, durationMs: 1 }).record
+        .writeScope,
+    ).toBe(UNMEASURED);
+  });
+
+  it('carries the write scope, every stub and the arm name of a one-task arm', () => {
+    const scope = { paths: 7, leftOut: 2 };
+    const ran = buildAblationOutcome({
+      instanceId: 'a__a-1',
+      arm: oneTask,
+      result: result(),
+      durationMs: 1,
+      writeScope: scope,
+    });
+    expect(ran.record.writeScope).toEqual(scope);
+    expect(ran.record.arm).toBe('single-shot');
+    expect(ran.record.stubbed).toEqual(['research', 'plan', 'vote', 'decompose', 'qaReview']);
+    expect(ran.record.planStatus).toBe('stubbed');
+    expect(ran.record.voteIterations).toBe(UNMEASURED);
+    expect(ran.record.qaIterations).toBe(UNMEASURED);
+    expect(ran.prediction.model_name_or_path).toBe('nexus-agents+single-shot');
+    const failed = buildErroredOutcome({
+      instanceId: 'a__a-1',
+      arm: oneTask,
+      durationMs: 1,
+      stage: 'refused',
+      writeScope: scope,
+    });
+    expect(failed.record.writeScope).toEqual(scope);
+    expect(failed.record.stubbed).toEqual(oneTask.stubbed);
+  });
+});
+
 describe('armModelName', () => {
   it('names each arm distinctly', () => {
     expect(armModelName('minus-qa')).toBe('nexus-agents+minus-qa');

@@ -86,6 +86,37 @@ describe('readOutcome', () => {
     expect(out?.prediction.model_name_or_path).toBe('nexus-agents+minus-qa');
   });
 
+  it('takes the write scope from the parent and never from the child', () => {
+    const claimed = written({ writeScope: { paths: 999, leftOut: 0 } });
+    expect(readOutcome(claimed, CONTEXT)?.record.writeScope).toBe(UNMEASURED);
+    const given = readOutcome(claimed, { ...CONTEXT, writeScope: { paths: 3, leftOut: 1 } });
+    expect(given?.record.writeScope).toEqual({ paths: 3, leftOut: 1 });
+  });
+
+  it('does not let a child report on a stage its arm stubbed', () => {
+    const claims = { planStatus: 'approved', voteIterations: 2, qaIterations: 3 };
+    const noVote = readOutcome(written({ arm: 'minus-vote', ...claims }), { ...CONTEXT, arm: 'minus-vote' });
+    expect(noVote?.record.planStatus).toBe('stubbed');
+    expect(noVote?.record.voteIterations).toBe(UNMEASURED);
+    expect(noVote?.record.qaIterations).toBe(3);
+    const noQa = readOutcome(written({ arm: 'minus-qa', ...claims }), { ...CONTEXT, arm: 'minus-qa' });
+    expect(noQa?.record.planStatus).toBe('approved');
+    expect(noQa?.record.voteIterations).toBe(2);
+    expect(noQa?.record.qaIterations).toBe(UNMEASURED);
+    // With the vote stubbed and nothing said of the plan, nothing is claimed for it.
+    const silent = readOutcome(written({ arm: 'minus-vote', planStatus: 'nonsense' }), {
+      ...CONTEXT,
+      arm: 'minus-vote',
+    });
+    expect(silent?.record.planStatus).toBe(UNMEASURED);
+  });
+
+  it('does not let a child say the vote was stubbed in an arm that holds one', () => {
+    const out = readOutcome(written({ planStatus: 'stubbed', voteIterations: 1 }), CONTEXT);
+    expect(out?.record.planStatus).toBe(UNMEASURED);
+    expect(out?.record.voteIterations).toBe(1);
+  });
+
   it('drops fields it does not know and values of the wrong kind', () => {
     const out = readOutcome(
       written({
@@ -439,6 +470,22 @@ describe('createProcessRunner', () => {
       ...over,
     });
   }
+
+  it('refuses an arm it does not know before anything is cloned or started', async () => {
+    let cloned = 0;
+    const run = runner({
+      clone: (...args) => {
+        cloned += 1;
+        return cloneWith()(...args);
+      },
+    });
+    for (const arm of ['single-shot', 'minus-decompose', 'constructor', '__proto__', '../x', '']) {
+      await expect(run({ instance: INSTANCE, arm: arm as 'full' }), arm).rejects.toThrow(
+        /arm this runner does not know/,
+      );
+    }
+    expect(cloned).toBe(0);
+  });
 
   it('refuses an unknown CLI slot when it is built, before any run', () => {
     expect(() => runner({ disabledClis: ['agy'] })).toThrow(/unknown CLI slot/);
