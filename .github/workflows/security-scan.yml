@@ -1,7 +1,8 @@
 name: Security Scan
 
 # Shared security-scanning workflow for the nexus-substrate org.
-# Gating job: secret scan (gitleaks) — fails the run if secrets are found.
+# Gating jobs: secret scan (gitleaks) — fails the run if secrets are found; dependency
+# audit (npm) — fails it on a known fault of high severity or worse.
 # Informational job: SAST (semgrep) reports findings in the logs but does not
 # block merges (continue-on-error).
 

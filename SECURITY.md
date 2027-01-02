@@ -16,12 +16,14 @@ Please do not open a public issue for a vulnerability. Write to
 
 ## What to keep in mind when using this package
 
-- Running a benchmark sends task text from a public dataset to a model, and the ablation commands
-  run agents on code from public repositories. Treat all of that as untrusted. The runbooks in
-  `docs/` put it on machines that hold nothing else.
-- Scoring runs the code of a patch. It belongs on a machine made for it, never on one that holds
-  logins. See `docs/ablation-scoring-runbook.md`.
-- What comes back from those machines is read as text and checked. It is never run.
+- Running a benchmark sends task text from a public dataset to a model. Treat that text as
+  untrusted.
+- The ablation commands run agents on code from public repositories. Run them only on a machine made
+  for it. That machine holds logins for the models, and they have to be treated as exposed and
+  revoked afterwards. See `docs/ablation-vm-runbook.md`.
+- Scoring runs the code of a patch. It belongs on another machine, one that holds no login at all.
+  See `docs/ablation-scoring-runbook.md`.
+- What comes back from either machine is read as text on your own computer, and never run there.
 
 ## What is checked
 
