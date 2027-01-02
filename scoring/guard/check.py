@@ -4,6 +4,8 @@
   python3 check.py open   <the laptop's address on the local network>
   python3 check.py closed <the laptop's address on the local network>
 
+It cannot see every rule: loaded.sh, on the laptop, compares them all.
+
 That nothing answers does not show a guard: nothing may be listening. So each place is asked with a
 packet that only the guard refuses in the way it does, and the place counts as guarded only when
 that refusal comes back. Exit 0 when everything is as that guard should have it, 1 when something
@@ -47,9 +49,9 @@ def refusal(host, own=False):
     return "no refusal"
 
 
-def connect(host):
+def connect(host, port=443):
     try:
-        with socket.create_connection((host, 443), 5):
+        with socket.create_connection((host, port), 5):
             return "open"
     except TimeoutError:
         return "silent"
@@ -86,14 +88,19 @@ def main(arguments):
             (f"a local address, {each}", refusal(each), "guard")
             for each in ("10.99.99.99", "172.30.99.99", "192.168.99.99", "169.254.169.254", "100.99.99.99")
         ),
+        # No host is at the last address, so only a guard can refuse there.
+        *(
+            (f"{name}, tcp {port}", connect(host, port), "Connection refused")
+            for name, host in (("the laptop", LAPTOP), ("the laptop's local address", own), ("192.168.99.99", "192.168.99.99"))
+            for port in (22, 53, 80, 443)
+        ),
         ("IPv6", ipv6(), "none"),
     ]
     if state == "open":
         looks.append(("a public address", connect(PUBLIC), "open"))
     else:
         looks.append(("a public address", refusal(PUBLIC), "guard"))
-        answer = connect(PUBLIC)
-        looks.append(("a public address, tcp", answer, "Connection refused"))
+        looks += [(f"a public address, tcp {port}", connect(PUBLIC, port), "Connection refused") for port in (53, 80, 443)]
     for what, got, wanted in looks:
         print(f"{'ok  ' if got == wanted else 'FAIL'} {what}: {got}" + ("" if got == wanted else f", not {wanted}"))
     wrong = sum(got != wanted for _, got, wanted in looks)

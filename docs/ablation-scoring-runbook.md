@@ -88,7 +88,9 @@ python3 check.py open <laptop address>    # must exit 0
 ```
 
 It asks with packets that only the guard refuses in the way it does, so a place
-where nothing listens does not pass for a guarded one. `test.py` shows what the
+where nothing listens does not pass for a guarded one. It cannot see every
+rule, the one against forged packets among them: `sudo ./loaded.sh open` on the
+laptop compares them all with the file, and must exit 0 too. `test.py` shows what the
 rules do by themselves; only `check.py` shows how they get on with the laptop's
 other firewall rules, and on a real laptop it has never been tried. If anything
 is not as it should be, stop: do not loosen the guard to get on.
@@ -266,14 +268,20 @@ no snapshot holds it, and a restart of the laptop or another program that
 reloads the firewall takes it away:
 
 1. after the machine has started, and before the rows or any patch is copied to
-   it: on the laptop, `sudo nft list table inet scoring_guard` must show the rules
-   of `closed.nft`, and in the machine `python3 check.py closed <laptop address>`
-   must exit 0;
-2. after the call: on the laptop, the same `nft` line again. What the machine
-   itself says then counts for nothing, since a patch has run on it.
+   it: on the laptop, `sudo ~/nexus-eval-swebench/scoring/guard/loaded.sh closed`
+   must exit 0, and in the machine `python3 check.py closed <laptop address>` must
+   exit 0;
+2. after the run has been brought out (S8) and the machine ended with
+   `virsh destroy`: on the laptop, `loaded.sh closed` must exit 0 again. What the
+   machine itself says then counts for nothing, since a patch has run on it.
 
-If the second look fails, the tests may have had a network: discard the run and
-see "Scoring again" in S8.
+`loaded.sh` compares every rule that is loaded with the file; `check.py` shows
+that the rules are what the machine really meets. Neither stands in for the
+other.
+
+If the guard is found missing or changed at any time, `virsh destroy scoring`
+first, before looking into it. Then load `closed.nft`, revert to `clean`, discard
+the run, since its tests may have had a network, and see "Scoring again" in S8.
 
 Traffic is refused and not dropped, so that the tool does not wait for an
 answer. For anything but TCP the laptop's kernel sends only about one refusal a

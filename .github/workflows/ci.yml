@@ -26,7 +26,7 @@ jobs:
   guard:
     # Tries the scoring machine's firewall rules on real packets, in network namespaces of its own.
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - run: sudo python3 scoring/guard/test.py

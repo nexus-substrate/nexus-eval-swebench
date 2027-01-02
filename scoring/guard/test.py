@@ -57,26 +57,40 @@ while True:
     s.sendto(d, a)
 """
 
-# A packet with a source that is not the guest's: argv is source, source port, target, target port.
+# A packet with a source that is not the guest's: argv is source, source port, target, target port,
+# protocol. A refusal quotes the packet, or answers its sequence number: both would carry the mark.
 FORGE = """
 import socket, struct, sys
-source, sport, target, dport = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
-body = b'FORGED'
-udp = struct.pack('!HHHH', sport, dport, 8 + len(body), 0) + body
-ip = struct.pack('!BBHHHBBH4s4s', 69, 0, 0, 1, 0, 64, 17, 0, socket.inet_aton(source), socket.inet_aton(target))
-socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW).sendto(ip + udp, (target, 0))
+source, sport, target, dport, proto = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5]
+a, b = socket.inet_aton(source), socket.inet_aton(target)
+def total(d):
+    n = sum(struct.unpack(f'!{len(d) // 2}H', d))
+    while n >> 16:
+        n = (n & 0xFFFF) + (n >> 16)
+    return ~n & 0xFFFF
+if proto == 'udp':
+    number, packet = 17, struct.pack('!HHHH', sport, dport, 14, 0) + b'FORGED'
+elif proto == 'tcp':
+    before = int.from_bytes(b'FORG', 'big') - 1
+    make = lambda c: struct.pack('!HHIIBBHHH', sport, dport, before, 0, 80, 2, 999, c, 0)
+    number, packet = 6, make(total(a + b + struct.pack('!HH', 6, 20) + make(0)))
+else:
+    make = lambda c: struct.pack('!BBHHH', 8, 0, c, 7, 1) + b'FORGED'
+    number, packet = 1, make(total(make(0)))
+ip = struct.pack('!BBHHHBBH4s4s', 69, 0, 0, 1, 0, 64, number, 0, a, b)
+socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW).sendto(ip + packet, (target, 0))
 """
 
-# Says whether any ICMP message that arrives in two seconds has the forged packet in it.
+# Says whether the mark arrives, in any IPv4 packet, within a second.
 LISTEN = """
-import socket, sys, time
-s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+import socket, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x0800))
 print('ready', flush=True)
-end, seen = time.time() + 2, False
+end, seen = time.time() + 1, False
 while (left := end - time.time()) > 0:
     s.settimeout(left)
     try:
-        seen = seen or b'FORGED' in s.recv(2000)
+        seen = seen or b'FORG' in s.recv(2000)
     except TimeoutError:
         break
 print('arrived' if seen else 'nothing')
@@ -211,17 +225,31 @@ def forged(state):
         for interface in ("all", BRIDGE):
             inside(LAPTOP, "sysctl", "-qw", f"net.ipv4.conf.{interface}.rp_filter={strictness}")
         time.sleep(1.5)
-        for what, receiver, source, target in (
-            ("internet", NET, NET4, LAPTOP4),
-            ("local network", LAN, LAN4, LAPTOP4),
-            ("internet, sent on", NET, NET4, LAN4),
-        ):
-            got = during(receiver, LISTEN, [], lambda a=source, b=target: run(GUEST, FORGE, a, 9, b, 9))
-            yield f"{state}, rp_filter {strictness}: forged, data out to the {what}", got
+        for proto in ("udp", "tcp", "icmp") if strictness == 0 else ("udp",):
+            for what, receiver, source, target in (
+                ("internet", NET, NET4, LAPTOP4),
+                ("local network", LAN, LAN4, LAPTOP4),
+                ("internet, sent on", NET, NET4, LAN4),
+            ):
+                # The kernel sends a host about one refusal a second for anything but TCP.
+                time.sleep(1.2)
+                sent = (source, 9, target, 9, proto)
+                got = during(receiver, LISTEN, [], lambda sent=sent: run(GUEST, FORGE, *sent))
+                yield f"{state}, rp_filter {strictness}: forged {proto}, data out to the {what}", got
         got = during(
-            LAPTOP, VICTIM, [LAPTOP_ON_NET, NET4], lambda: run(GUEST, FORGE, NET4, 9, LAPTOP_ON_NET, 5555)
+            LAPTOP, VICTIM, [LAPTOP_ON_NET, NET4], lambda: run(GUEST, FORGE, NET4, 9, LAPTOP_ON_NET, 5555, "udp")
         )
         yield f"{state}, rp_filter {strictness}: forged, data into the laptop's connection", got
+
+
+def loaded(state):
+    done = subprocess.run(
+        ["ip", "netns", "exec", LAPTOP, "sh", os.path.join(HERE, "loaded.sh"), state],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return done.returncode
 
 
 def check(state):
@@ -317,6 +345,8 @@ def build():
         (LAN, LAN4, 9, "udp"),
         (NET, NET4, 443, "tcp"),
         (NET, NET4, 9, "udp"),
+        (NET, NET4, 53, "udp"),
+        (NET, NET4, 53, "tcp"),
         (NET, NET6, 443, "tcp"),
     ):
         if IPV6 or ":" not in host:
@@ -327,6 +357,8 @@ def build():
 PLACES = (
     ("guest to the internet", GUEST, NET4, 443, "tcp", 0),
     ("guest to the internet, udp", GUEST, NET4, 9, "udp", 0),
+    ("guest to the internet, name lookup", GUEST, NET4, 53, "udp", 0),
+    ("guest to the internet, name lookup, tcp", GUEST, NET4, 53, "tcp", 0),
     ("guest to the internet, IPv6", GUEST, NET6, 443, "tcp", 0),
     ("guest to the local network", GUEST, LAN4, 80, "tcp", 0),
     ("guest to the local network, udp", GUEST, LAN4, 9, "udp", 0),
@@ -393,8 +425,17 @@ def early(state):
         expect(f"{state}: connection made before, {what}", "closed", use(each))
 
 
+# Addresses that are not the internet: RFC 6890, and multicast with all above it.
+NOT_PUBLIC = (
+    "0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/3"
+)
+
+
 def main():
     build()
+    # Some of these cannot be tried with packets, so the list is held to this one as text.
+    ranges = re.search(r"ip daddr \{([^}]*)\} goto refuse", open(os.path.join(HERE, "open.nft"), encoding="utf8").read())
+    expect("open.nft refuses every range that is not public", NOT_PUBLIC, " ".join(ranges.group(1).replace(",", " ").split()))
     # A real laptop follows connections whether the guard is there or not: libvirt's rules need it.
     load_text(
         "table inet follow {\n chain watch {\n"
@@ -409,9 +450,12 @@ def main():
         raise SystemExit("closed.nft has no source chain to take away")
     load_text(weak)
     for what, got in forged("no source chain"):
-        if "rp_filter 0" in what:
+        # A refusal of TCP goes back the way the packet came, as the kernel makes it, and not to the
+        # forged source. So there is nothing to see, and the cases of TCP below show less than the others.
+        if "rp_filter 0" in what and "forged tcp" not in what:
             expect(what, "arrived", got)
     inside(LAPTOP, "nft", "delete", "table", "inet", "scoring_guard")
+    expect("loaded.sh with no guard", 1, loaded("closed"))
     expect("check.py asked for open with no guard", 1, check("open").returncode)
     expect("check.py asked for closed with no guard", 1, check("closed").returncode)
 
@@ -422,13 +466,15 @@ def main():
         "laptop to the internet",
     }
     early("open")
-    look("open", untouched | {"guest to the internet", "guest to the internet, udp"})
+    look("open", untouched | {what for what, *_ in PLACES if what.startswith("guest to the internet") and "IPv6" not in what})
     for what, got in forged("open"):
         expect(what, "nothing", got)
     done = check("open")
     expect("check.py asked for open", 0, done.returncode)
     if done.returncode:
         print(done.stdout)
+    expect("loaded.sh, open", 0, loaded("open"))
+    expect("loaded.sh asked for closed, with open loaded", 1, loaded("closed"))
     expect("check.py asked for closed, with open loaded", 1, check("closed").returncode)
 
     outward, inward = hold(GUEST, NET4, 443), hold(LAPTOP, GUEST4, 22)
@@ -445,6 +491,10 @@ def main():
     expect("check.py asked for closed", 0, done.returncode)
     if done.returncode:
         print(done.stdout)
+    expect("loaded.sh, closed", 0, loaded("closed"))
+    inside(LAPTOP, "nft", "insert", "rule", "inet", "scoring_guard", "forward", "tcp", "dport", "53", "accept")
+    expect("loaded.sh, closed, with one rule put in", 1, loaded("closed"))
+    load("closed.nft")
     expect("check.py asked for open, with closed loaded", 1, check("open").returncode)
 
     early("closed")

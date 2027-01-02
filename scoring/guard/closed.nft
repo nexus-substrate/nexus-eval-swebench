@@ -37,5 +37,7 @@ table inet scoring_guard {
   chain refuse {
     meta l4proto tcp counter reject with tcp reset
     counter reject with icmp type net-prohibited
+    # Nothing gets here but IPv6, should it ever get past the chain source.
+    counter drop
   }
 }
