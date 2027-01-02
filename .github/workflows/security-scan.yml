@@ -1,7 +1,8 @@
 name: Security Scan
 
 # Shared security-scanning workflow for the nexus-substrate org.
-# Gating job: secret scan (gitleaks) — fails the run if secrets are found.
+# Gating jobs: secret scan (gitleaks) — fails the run if secrets are found; dependency
+# audit (npm) — fails it on a known fault of high severity or worse.
 # Informational job: SAST (semgrep) reports findings in the logs but does not
 # block merges (continue-on-error).
 
@@ -49,3 +50,15 @@ jobs:
         run: |
           pip install --quiet semgrep
           semgrep scan --config auto --error=false --metrics=off || true
+
+  audit:
+    name: Dependency audit (npm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+      # Reads package-lock.json only. A newly published fault turns this red until it is fixed.
+      - run: npm audit --audit-level=high
