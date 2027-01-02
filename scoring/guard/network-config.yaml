@@ -1,0 +1,13 @@
+# The scoring machine's own network settings, for cloud-init. Its one address is the one open.nft
+# and closed.nft let speak. Names are looked up at a public server, which closed.nft refuses.
+version: 2
+ethernets:
+  only:
+    match: { name: 'en*' }
+    dhcp4: false
+    dhcp6: false
+    accept-ra: false
+    link-local: []
+    addresses: [192.168.232.20/24]
+    routes: [{ to: default, via: 192.168.232.1 }]
+    nameservers: { addresses: [9.9.9.9] }

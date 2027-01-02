@@ -3,9 +3,8 @@
 **Status: a draft that has never been carried out.** No scoring machine has been
 made, no image has been fetched, the evaluation tool has not been run by this
 project, and no patch has been scored. The tool's behaviour described here was
-read from its source at one commit and not tried. The network guard of S5 is
-marked **not built**; until it is, this cannot be followed end to end. The
-commands of ours have been run on made-up files only. Read `docs/ablation-scoring-design.md` first: it gives the
+read from its source at one commit and not tried. The network guard has
+been tried on stand-in networks only, never on the laptop. The commands of ours have been run on made-up files only. Read `docs/ablation-scoring-design.md` first: it gives the
 reasons, and this file only orders steps 3 to 8 of its plan.
 
 It takes over where `docs/ablation-vm-runbook.md` ends, after "Getting the
@@ -40,12 +39,61 @@ agent session does either, and none runs on the scoring machine.
 
 A second virtual machine, apart from the agent machine, on a network and bridge
 of its own, with Docker and Python 3.12 on x86-64 (the tool
-asks for 3.10 or later; the lock file of S2 is made for 3.12). Of
-the pilot runbook, only the making of the machine applies: none of its sign-in
-steps do. No CLI sign-in, no `docker login`, no registry or dataset token, ever.
+asks for 3.10 or later; the lock file of S2 is made for 3.12). Follow this page
+and not the pilot runbook's commands, which would put the machine on the agent
+machine's network. No CLI sign-in, no `docker login`, no registry or dataset token, ever.
 Size its disk for the images: their sizes are not known yet. Its memory and
 disk are the only limit on a test besides time, since the tool sets none on a
 container.
+
+Its network and its guard are in `scoring/guard/` of this repository. The guard
+is a table of firewall rules on the laptop, `scoring_guard`, in two states:
+`open.nft` leaves public addresses open to the machine and refuses it the laptop
+and the local network; `closed.nft` refuses it everything. Both drop any packet
+that does not come from the machine's one address. A network reached through a
+VPN of the laptop's can have public addresses too: turn the VPN off.
+
+Read `test.py` before running it as root; it changes nothing outside network
+namespaces of its own. Load the guard before the machine's network exists:
+
+```sh
+cd ~/nexus-eval-swebench/scoring/guard
+sudo python3 test.py                      # must end "all as wanted"
+sudo nft -f open.nft
+virsh net-define network.xml && virsh net-start scoring-net
+ssh-keygen -t ed25519 -f ~/.ssh/scoring   # a key for this machine and nothing else
+virt-install --name scoring --memory 8192 --vcpus 4 --import \
+  --disk size=<GB>,backing_store=/var/lib/libvirt/images/<ubuntu-cloud-image>.img,backing_format=qcow2 \
+  --cloud-init user-data=user-data.yaml,network-config=network-config.yaml \
+  --network network=scoring-net,port.isolated=yes --osinfo <name from `virt-install --osinfo list`> \
+  --graphics none --noautoconsole
+virsh domiflist scoring                   # must show one interface, on scoring-net
+```
+
+`user-data.yaml` is yours to write: one user, `admin`, with sudo and the public
+half of that key. These `virsh` and `virt-install` lines are untested.
+
+Do not set the network or the machine to start by themselves: rules loaded by
+hand are gone after the laptop restarts, and the network would then come up with
+no guard. After a restart, load the guard of the step you are in, and only then
+start the network. The guard has a table and a bridge of its own, and loading it
+leaves the agent machine's guard alone. Do not edit the files of one into the
+other.
+
+Copy `check.py` to the machine, and look at the guard from inside before going
+on. Give it the laptop's own address on the local network:
+
+```sh
+python3 check.py open <laptop address>    # must exit 0
+```
+
+It asks with packets that only the guard refuses in the way it does, so a place
+where nothing listens does not pass for a guarded one. It cannot see every
+rule, the one against forged packets among them: `sudo ./loaded.sh open` on the
+laptop compares them all with the file, and must exit 0 too. `test.py` shows what the
+rules do by themselves; only `check.py` shows how they get on with the laptop's
+other firewall rules, and on a real laptop it has never been tried. If anything
+is not as it should be, stop: do not loosen the guard to get on.
 
 ## S2. Install the tool at the pinned commit, in the machine
 
@@ -201,30 +249,56 @@ scored.
 A digest fixes which image runs, not who built it. The first digest is taken on
 trust from a tag.
 
-## S5. Close the network, then take the clean snapshot, on the laptop — not built
+## S5. Close the network, then take the clean snapshot, on the laptop
 
-Refuse the scoring machine's outbound traffic from the laptop that hosts it,
-where the machine cannot undo it: the internet, the local network and the
-laptop itself, name lookups and IPv6 included. Refuse, do not silently drop, or
-the tool waits. The tool gives a test container the engine's default network,
-so this is the only thing between a test and everything else.
+Refuse the scoring machine's traffic from the laptop that hosts it, where the
+machine cannot undo it: the internet, the local network and the laptop itself,
+name lookups and IPv6 included. The tool gives a test container the engine's
+default network, so this is the only thing between a test and everything else.
 
-**No guard for this exists.** The guard in the pilot runbook does a different
-job (it leaves the internet open) and must not be adapted by loading an edited
-copy of its file: that file begins by deleting its own table, which is the
-agent machine's guard. A scoring guard needs a table name of its own and the
-scoring machine's own bridge. Until one is written and tried, stop here.
+```sh
+sudo nft -f ~/nexus-eval-swebench/scoring/guard/closed.nft
+```
 
-A guard loaded by hand is gone after the laptop restarts. Check from inside the
-machine that an outbound connection is refused now, and again before every
-call in S6 and S7.
+A connection the machine made before this ends with it. The laptop can still
+open connections to the machine, which can answer them, and nothing more.
 
-Then shut the machine down and take a snapshot named `clean`: tool in place,
+**Look at the guard twice for every call in S6 and S7.** It is on the laptop, so
+no snapshot holds it, and a restart of the laptop or another program that
+reloads the firewall takes it away:
+
+1. after the machine has started, and before the rows or any patch is copied to
+   it: on the laptop, `sudo ~/nexus-eval-swebench/scoring/guard/loaded.sh closed`
+   must exit 0, and in the machine `python3 check.py closed <laptop address>` must
+   exit 0;
+2. after the run has been brought out (S8) and the machine ended with
+   `virsh destroy`: on the laptop, `loaded.sh closed` must exit 0 again. What the
+   machine itself says then counts for nothing, since a patch has run on it.
+
+`loaded.sh` compares every rule that is loaded with the file; `check.py` shows
+that the rules are what the machine really meets. Neither stands in for the
+other.
+
+If the guard is found missing or changed at any time, `virsh destroy scoring`
+first, before looking into it. Then load `closed.nft`, revert to `clean`, discard
+the run, since its tests may have had a network, and see "Scoring again" in S8.
+
+Traffic is refused and not dropped, so that the tool does not wait for an
+answer. For anything but TCP the laptop's kernel sends only about one refusal a
+second, so a test that looks up many names can still wait for some of them. It
+is the same for every arm and for the reference fix.
+
+The network is opened again only after the machine has been reverted to `clean`,
+with `open.nft`, never by removing the table.
+
+Then look at the guard as in 1, shut the machine down and take a snapshot named
+`clean`: tool in place,
 images fetched, network closed, no rows file and no patch on it.
 
 ## S6. Prove the setup on the reference fix
 
-Only now copy the pinned rows file from S4 to the machine. From a new, empty working directory
+Start the machine and look at the guard, as S5 says. Only then copy the pinned
+rows file from S4 to the machine. From a new, empty working directory
 under a fixed path, `/srv/scoring/runs/<run id>`:
 
 ```sh
@@ -288,7 +362,8 @@ containers, so the first arm must not be scored on the machine it left.
 
 ## S7. Score one arm at a time
 
-Copy one arm's `predictions-<arm>.jsonl` from `~/ablation/pilot-scoring/` to the
+Start the machine and look at the guard, as S5 says, before each arm. Then copy
+one arm's `predictions-<arm>.jsonl` from `~/ablation/pilot-scoring/` to the
 machine. The patches in it are hostile text; score-prep checked the file's
 shape, not its patches. For each arm, from its own new working directory:
 
@@ -313,8 +388,10 @@ change the images, the tool or the rows file under the next arm, and could make
 any check run inside the machine say what it liked.
 
 If an image's digest has changed since S4, stop: revert to `clean`, and only
-then open the network, do all of S4 again with a new output directory, close the
-network, take a new `clean` and do S6 again with the newly pinned rows. Then
+then load `open.nft`, check it from inside as in S1, and do all of S4 again with
+a new output directory. Close the network as in S5, take a new snapshot
+`clean-2`, which takes the place of `clean` from there on, and do S6 again with
+the newly pinned rows. Then
 score every arm again, those already scored included, as under "Scoring again"
 in S8: their verdicts were made on other images.
 

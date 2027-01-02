@@ -1,0 +1,7 @@
+<network>
+  <name>scoring-net</name>
+  <forward mode='nat'/>
+  <bridge name='virbr-scr' stp='off' delay='0'/>
+  <dns enable='no'/>
+  <ip address='192.168.232.1' netmask='255.255.255.0'/>
+</network>

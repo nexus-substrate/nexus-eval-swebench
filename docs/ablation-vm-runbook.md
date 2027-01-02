@@ -129,10 +129,17 @@ of this.
 table inet ablation_guard
 delete table inet ablation_guard
 table inet ablation_guard {
+  chain source {
+    type filter hook prerouting priority raw; policy accept;
+    iifname != "virbr-abl" return
+    ip saddr 0.0.0.0 ip daddr 255.255.255.255 udp sport 68 udp dport 67 accept
+    ip saddr 192.168.231.0/24 accept
+    counter drop
+  }
   chain input {
     type filter hook input priority filter; policy accept;
     iifname != "virbr-abl" return
-    ct state established,related accept
+    ct state established ct direction reply accept
     udp dport { 53, 67 } accept
     tcp dport 53 accept
     counter drop
@@ -146,6 +153,8 @@ table inet ablation_guard {
 }
 ```
 
+The first chain drops what does not come from an address of this network, IPv6
+included, so that the guest cannot send under an address that is not its own.
 A drop in any nftables base chain is final, so this should not depend on its
 order against libvirt's own rules. Not verified: which firewall backend the
 laptop's libvirt uses; whether another firewall on the laptop (ufw, Docker's

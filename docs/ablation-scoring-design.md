@@ -13,8 +13,8 @@ not built. Step 7 exists as `nexus-eval-ablation-score-read`
 reads one scoring run's summary and each submitted task's report and log, and
 writes a verdict per patch. It too has been run on made-up files only, never on
 files the evaluation wrote. Steps 3 to 6, which run the evaluation, are
-written down in `docs/ablation-scoring-runbook.md` and have never been carried out;
-the network guard they need is not built. What this page says about this repository was checked against its code.
+written down in `docs/ablation-scoring-runbook.md` and have never been carried out.
+Their network guard, in `scoring/guard/`, has been tried on stand-in networks only. What this page says about this repository was checked against its code.
 What it says about the evaluation tool was read in the tool's source at one
 fixed commit on 2027-01-01, by an agent that ran none of it; every such
 statement is what the code says, not what was seen to happen. What it says
